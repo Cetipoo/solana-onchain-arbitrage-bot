@@ -2,8 +2,10 @@
 use crate::{
     archer::{self, ARCHER},
     dlmm_pro::{self, DLMM_PRO, DLMM_PRO_EVENT_AUTHORITY, DLMM_PRO_POOL_AUTHORITY},
+    goonfi_v2::{self, GOONFI_V2},
     hylo::{HyloPool, HYLO_EXCHANGE, HYLO_STABILITY},
     stake_pool::{StakePool, SPL_STAKE_POOL},
+    zerofi::{self, ZEROFI},
 };
 use anyhow::{bail, ensure, Context, Result};
 use executor_v10_abi::{
@@ -52,6 +54,9 @@ pub const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPx
 pub const MEMO: Pubkey = pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 pub const ASSOCIATED: Pubkey = pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 pub const SYSTEM: Pubkey = pubkey!("11111111111111111111111111111111");
+/// The instructions sysvar, which GoonFi v2 and ZeroFi read to classify
+/// their caller.
+const INSTRUCTIONS_SYSVAR: Pubkey = pubkey!("Sysvar1nstructions1111111111111111111111111");
 
 #[cfg(test)]
 #[path = "v10_tests.rs"]
@@ -468,6 +473,14 @@ impl PoolPair {
                 ensure!(archer::is_market(data), "invalid Archer market");
                 archer::MARKET_PAIR
             }
+            GOONFI_V2 => {
+                ensure!(goonfi_v2::is_market(data), "invalid GoonFi v2 market");
+                goonfi_v2::MARKET_PAIR
+            }
+            ZEROFI => {
+                ensure!(zerofi::is_market(data), "invalid ZeroFi mode-4 market");
+                zerofi::MARKET_PAIR
+            }
             FUTARCHY => {
                 // A live proposal splits the Dao's liquidity into spot, pass
                 // and fail pools, which the executor does not trade.
@@ -492,11 +505,16 @@ impl PoolPair {
     }
 
     fn vaults_for(&self, x: Pubkey, base: Pubkey) -> Result<[Pubkey; 2]> {
+        self.orient(self.vaults, x, base)
+    }
+
+    /// `pair`, listed in the pool's mint order, in X/base order.
+    fn orient<T: Copy>(&self, pair: [T; 2], x: Pubkey, base: Pubkey) -> Result<[T; 2]> {
         ensure!(x != base, "pool mints must differ");
         if self.mints == [x, base] {
-            Ok(self.vaults)
+            Ok(pair)
         } else if self.mints == [base, x] {
-            Ok([self.vaults[1], self.vaults[0]])
+            Ok([pair[1], pair[0]])
         } else {
             bail!("pool does not match the declared mint pair")
         }
@@ -550,6 +568,14 @@ pub enum PoolKeys<'a> {
         /// splits tied prices: `archer::select_books`.
         books: &'a [Pubkey],
     },
+    GoonFi {
+        oracle: Pubkey,
+    },
+    ZeroFi {
+        /// Vault-state accounts in X/base order.
+        vault_states: [Pubkey; 2],
+        authority: Pubkey,
+    },
 }
 impl PoolKeys<'_> {
     fn program(self) -> Pubkey {
@@ -564,6 +590,8 @@ impl PoolKeys<'_> {
             Self::Dlmm { .. } => DLMM,
             Self::DlmmPro { .. } => DLMM_PRO,
             Self::Archer { .. } => ARCHER,
+            Self::GoonFi { .. } => GOONFI_V2,
+            Self::ZeroFi { .. } => ZEROFI,
         }
     }
 
@@ -583,6 +611,8 @@ impl PoolKeys<'_> {
             Self::Dlmm { .. } => Venue::Dlmm,
             Self::DlmmPro { .. } => Venue::DlmmPro,
             Self::Archer { .. } => Venue::Archer,
+            Self::GoonFi { .. } => Venue::GoonFi,
+            Self::ZeroFi { .. } => Venue::ZeroFi,
         }
     }
 }
@@ -990,7 +1020,8 @@ impl PoolAccounts {
             let block = StakePool::read_trading(data, x, base)?.accounts(pool)?;
             return Self::from_issuer(owner, pool, block.to_vec(), Venue::StakePool, x, base);
         }
-        let [x_vault, base_vault] = PoolPair::read(owner, data)?.vaults_for(x.mint, base.mint)?;
+        let pair = PoolPair::read(owner, data)?;
+        let [x_vault, base_vault] = pair.vaults_for(x.mint, base.mint)?;
         let keys = match owner {
             RAYDIUM => PoolKeys::Raydium,
             CPMM => PoolKeys::Cpmm {
@@ -1040,6 +1071,16 @@ impl PoolAccounts {
                     "DLMM Pro bitmap extension does not match its pool flag"
                 );
                 PoolKeys::DlmmPro { bitmap, arrays }
+            }
+            GOONFI_V2 => PoolKeys::GoonFi {
+                oracle: key(goonfi_v2::MARKET_ORACLE)?,
+            },
+            ZEROFI => {
+                let (vault_states, authority) = zerofi::market_keys(data)?;
+                PoolKeys::ZeroFi {
+                    vault_states: pair.orient(vault_states, x.mint, base.mint)?,
+                    authority,
+                }
             }
             _ => bail!("unsupported V10 pool program"),
         };
@@ -1122,6 +1163,30 @@ impl PoolAccounts {
                     AccountMeta::new(base_vault, false),
                 ]);
                 accounts.extend(books.iter().map(|&book| AccountMeta::new(book, false)));
+            }
+            PoolKeys::GoonFi { oracle } => {
+                accounts.extend([
+                    AccountMeta::new(pool, false),
+                    AccountMeta::new(x_vault, false),
+                    AccountMeta::new(base_vault, false),
+                    AccountMeta::new_readonly(oracle, false),
+                    AccountMeta::new_readonly(goonfi_v2::BLOOM, false),
+                    AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                ]);
+            }
+            PoolKeys::ZeroFi {
+                vault_states: [x_vault_state, base_vault_state],
+                authority,
+            } => {
+                accounts.extend([
+                    AccountMeta::new(pool, false),
+                    AccountMeta::new(x_vault, false),
+                    AccountMeta::new(base_vault, false),
+                    AccountMeta::new(x_vault_state, false),
+                    AccountMeta::new(base_vault_state, false),
+                    AccountMeta::new_readonly(authority, false),
+                    AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                ]);
             }
             PoolKeys::Raydium => {
                 ensure!(

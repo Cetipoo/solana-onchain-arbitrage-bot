@@ -1,16 +1,16 @@
 //! Configured transactions: each pool's role checked against its mints at
 //! startup, then the V10 instruction built from fresh chain state.
-use crate::archer;
 use crate::config::{DirectConfig, TransactionConfig, TriangleConfig};
 use crate::loader::AccountLoader;
 use crate::v10::{
     self as abi, ConversionAccounts, DirectGroup, MarketGroup, MintAccounts, PoolAccounts,
 };
+use crate::{archer, goonfi_v2};
 use anyhow::{bail, ensure, Context, Result};
 use executor_v10_abi::cost::{
     each_route_pools, transaction_cu, BasketGroup, BasketPool, DEFAULT_CONVERTER,
 };
-use executor_v10_abi::MAX_GROUPS;
+use executor_v10_abi::{Venue, MAX_COMPUTE_UNIT_LIMIT, MAX_GROUPS};
 use solana_sdk::{instruction::Instruction, pubkey, pubkey::Pubkey};
 use std::fmt;
 use tracing::warn;
@@ -464,8 +464,9 @@ impl Basket {
         self.groups.shapes().iter().map(|s| s.pools.len()).sum()
     }
 
-    /// CU the executor needs for whichever route the basket allows.
-    pub fn executor_cu(&self) -> u32 {
+    /// CU the executor needs for whichever route the basket allows, in a
+    /// transaction whose only instruction is the basket's.
+    pub fn executor_cu(&self) -> Result<u32> {
         // Only a pool quoted in the conversion's mint crosses settlements; a
         // triangle's intermediate trades the target against the stock.
         let converted = self.conversion.as_ref().map(|c| c.quote.mint);
@@ -500,8 +501,13 @@ impl Basket {
             .conversion
             .as_ref()
             .map_or(DEFAULT_CONVERTER, |c| c.pool.venue());
-        transaction_cu(&groups, converter, self.header.use_flashloan)
-            + archer_book_cu(&shapes, &groups)
+        // The limit is a fixed-width field, so its value leaves the
+        // instruction's length unchanged.
+        let goonfi_listing = goonfi_v2::listing_cu(&self.instruction(MAX_COMPUTE_UNIT_LIMIT)?);
+        Ok(
+            transaction_cu(&groups, converter, self.header.use_flashloan)
+                + swap_extra_cu(&shapes, &groups, goonfi_listing),
+        )
     }
 
     /// The executor instruction with `compute_unit_limit` for the executor.
@@ -547,22 +553,28 @@ impl Basket {
     }
 }
 
-/// The Archer book work `transaction_cu` leaves to its caller: admitting the
-/// books of every pool the transaction lists, and filling those of the route
-/// with the most, which is all a transaction executes. `groups` are the
-/// `shapes`' costs, in the same order.
-fn archer_book_cu(shapes: &[Shape<'_>], groups: &[BasketGroup<'_>]) -> u32 {
+/// The swap work `transaction_cu` leaves to its caller: admitting the Archer
+/// books of every pool the transaction lists, then the costliest route's
+/// Archer book fills and GoonFi sysvar listings, `goonfi_listing` each, since
+/// a transaction executes one route. `groups` are the `shapes`' costs, in the
+/// same order.
+fn swap_extra_cu(shapes: &[Shape<'_>], groups: &[BasketGroup<'_>], goonfi_listing: u32) -> u32 {
     let parse_cu = archer::parse_cu(
         shapes
             .iter()
             .flat_map(|shape| shape.pools.iter().copied())
             .map(PoolAccounts::accounts),
     );
+    let swap_cu = |pool: &PoolAccounts| match pool.venue() {
+        Venue::Archer => archer::swap_cu(pool.accounts()),
+        Venue::GoonFi => goonfi_listing,
+        _ => 0,
+    };
     let mut most = 0;
     each_route_pools(groups, |group, pools, _| {
         let route = pools
             .iter()
-            .map(|&pool| archer::swap_cu(shapes[group].pools[pool].accounts()))
+            .map(|&pool| swap_cu(shapes[group].pools[pool]))
             .sum::<u32>();
         most = most.max(route);
     });
@@ -582,8 +594,7 @@ mod tests {
     use super::*;
     use crate::hylo::{tests as hylo_state, HYLO_EXCHANGE, HYUSD, XSOL};
     use crate::v10::PoolKeys;
-    use executor_v10_abi::cost::{ARCHER_BOOK_CU, ARCHER_BOOK_PARSE_CU};
-    use executor_v10_abi::Venue;
+    use executor_v10_abi::cost::{goonfi_listing_cu, ARCHER_BOOK_CU, ARCHER_BOOK_PARSE_CU};
     use solana_client::rpc_client::RpcClient;
     use solana_sdk::account::Account;
 
@@ -956,7 +967,7 @@ mod tests {
         let (sol, usdc) = (mint(wallet, abi::SOL), mint(wallet, abi::USDC));
         let settled = |books: [usize; 3]| {
             let pools = books.map(|books| archer(target, sol, books)).to_vec();
-            basket(wallet, target, pools, None).executor_cu()
+            basket(wallet, target, pools, None).executor_cu().unwrap()
         };
         // Pools of 6 and 3 books are the costliest pair.
         assert_eq!(
@@ -973,13 +984,87 @@ mod tests {
                 quote: usdc,
                 pool: cpmm(usdc, sol),
             };
-            basket(wallet, target, pools, Some(conversion)).executor_cu()
+            basket(wallet, target, pools, Some(conversion))
+                .executor_cu()
+                .unwrap()
         };
         // The 6-book pool crossing through the 4-book USDC pool outweighs
         // the two settled pools' 8.
         assert_eq!(
             converted([2, 6, 4]),
             converted([1; 3]) + (10 - 2) * ARCHER_BOOK_CU + (12 - 3) * ARCHER_BOOK_PARSE_CU
+        );
+    }
+
+    /// Each GoonFi swap reads the whole instructions sysvar, and only the
+    /// costliest route's pools swap.
+    #[test]
+    fn goonfi_swaps_cost_their_sysvar_listing_on_one_route() {
+        use solana_instruction::{BorrowedAccountMeta, BorrowedInstruction};
+        use solana_instructions_sysvar::construct_instructions_data;
+
+        let wallet = Pubkey::new_unique();
+        let target = mint(wallet, Pubkey::new_unique());
+        let sol = mint(wallet, abi::SOL);
+        let goonfi = || {
+            PoolAccounts::from_keys(
+                Pubkey::new_unique(),
+                target,
+                sol,
+                [Pubkey::new_unique(), Pubkey::new_unique()],
+                PoolKeys::GoonFi {
+                    oracle: Pubkey::new_unique(),
+                },
+            )
+            .unwrap()
+        };
+        let basket = basket(
+            wallet,
+            target,
+            vec![goonfi(), goonfi(), goonfi(), cpmm(target, sol)],
+            None,
+        );
+        let instruction = basket.instruction(MAX_COMPUTE_UNIT_LIMIT).unwrap();
+        let sysvar = construct_instructions_data(&[BorrowedInstruction {
+            program_id: &instruction.program_id,
+            accounts: instruction
+                .accounts
+                .iter()
+                .map(|meta| BorrowedAccountMeta {
+                    pubkey: &meta.pubkey,
+                    is_signer: meta.is_signer,
+                    is_writable: meta.is_writable,
+                })
+                .collect(),
+            data: &instruction.data,
+        }])
+        .unwrap();
+        let pool = |venue| BasketPool {
+            venue,
+            settlement_quoted: true,
+            pump_quote_is_base: None,
+            adaptive_fee: None,
+        };
+        let venues = transaction_cu(
+            &[BasketGroup {
+                bridges: 0,
+                pools: &[
+                    pool(Venue::GoonFi),
+                    pool(Venue::GoonFi),
+                    pool(Venue::GoonFi),
+                    pool(Venue::RaydiumCpmm),
+                ],
+                target_token_2022: false,
+                base_token_2022: false,
+            }],
+            DEFAULT_CONVERTER,
+            false,
+        );
+        // A pair of GoonFi pools is the costliest route, so the third pool's
+        // listing is not reserved.
+        assert_eq!(
+            basket.executor_cu().unwrap(),
+            venues + 2 * goonfi_listing_cu(sysvar.len())
         );
     }
 
@@ -999,7 +1084,9 @@ mod tests {
                 PoolKeys::DammV2 { compounding },
             )
             .unwrap();
-            basket(wallet, target, vec![pool, cpmm(target, sol)], None).executor_cu()
+            basket(wallet, target, vec![pool, cpmm(target, sol)], None)
+                .executor_cu()
+                .unwrap()
         };
         assert_eq!(cu(true), cu(false) + 8_500 + 425);
     }
@@ -1024,7 +1111,9 @@ mod tests {
                 },
             )
             .unwrap();
-            basket(wallet, target, vec![pool, cpmm(target, sol)], None).executor_cu()
+            basket(wallet, target, vec![pool, cpmm(target, sol)], None)
+                .executor_cu()
+                .unwrap()
         };
         let fixed = cu(Some(false));
         // A pool whose fee is unknown is costed as adaptive.

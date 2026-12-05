@@ -4120,6 +4120,8 @@ dependencies = [
  "serde",
  "solana-client",
  "solana-commitment-config",
+ "solana-instruction 3.5.1",
+ "solana-instructions-sysvar 4.0.0",
  "solana-sdk",
  "spl-associated-token-account-interface",
  "toml",

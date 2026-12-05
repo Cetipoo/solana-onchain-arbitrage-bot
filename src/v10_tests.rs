@@ -1256,6 +1256,203 @@ fn a_futarchy_dao_lists_its_spot_pool_and_nothing_else() {
     );
 }
 
+/// A GoonFi v2 market of `pair[0]` priced in `pair[1]`, its vaults in the
+/// same order.
+pub(crate) fn goonfi_market(pair: [Pubkey; 2], vaults: [Pubkey; 2], oracle: Pubkey) -> Vec<u8> {
+    let mut state = vec![0; 2048];
+    state[..8].copy_from_slice(&[0x30, 0xbc, 0x2f, 0x35, 0x34, 0x58, 0x32, 0x9a]);
+    for (offset, key) in [
+        (0x50, pair[0]),
+        (0x70, pair[1]),
+        (0x90, vaults[0]),
+        (0xb0, vaults[1]),
+        (0xd0, oracle),
+    ] {
+        state[offset..offset + 32].copy_from_slice(key.as_ref());
+    }
+    state
+}
+
+/// A quoting ZeroFi mode-4 market of `pair[0]` priced in `pair[1]`, its
+/// vaults and vault states in the same order.
+pub(crate) fn zerofi_market(
+    pair: [Pubkey; 2],
+    vaults: [Pubkey; 2],
+    vault_states: [Pubkey; 2],
+    authority: Pubkey,
+) -> Vec<u8> {
+    let mut state = vec![0; 0x9520];
+    state[0x744] = 1;
+    state[0x747] = 4;
+    for (offset, key) in [
+        (0x48, pair[0]),
+        (0x68, pair[1]),
+        (0x88, vaults[0]),
+        (0xa8, vault_states[0]),
+        (0xc8, vaults[1]),
+        (0xe8, vault_states[1]),
+        (0x888, authority),
+    ] {
+        state[offset..offset + 32].copy_from_slice(key.as_ref());
+    }
+    state
+}
+
+/// A block's accounts as (key, writable) pairs, none of them a signer.
+fn listed(block: &PoolAccounts) -> Vec<(Pubkey, bool)> {
+    assert!(block.accounts().iter().all(|meta| !meta.is_signer));
+    block
+        .accounts()
+        .iter()
+        .map(|meta| (meta.pubkey, meta.is_writable))
+        .collect()
+}
+
+#[test]
+fn a_goonfi_block_lists_the_market_its_vaults_oracle_bloom_and_sysvar() {
+    let request = request();
+    let x = MintAccounts::ata(&request.wallet, Pubkey::new_unique(), TOKEN_2022).unwrap();
+    let base = request.settlement;
+    let [market, base_vault, quote_vault, oracle] = [(); 4].map(|()| Pubkey::new_unique());
+    let state = goonfi_market([x.mint, base.mint], [base_vault, quote_vault], oracle);
+    let build = |state: &[u8], x: MintAccounts, base: MintAccounts| {
+        PoolAccounts::from_state(market, GOONFI_V2, state, x, base, &[], None)
+    };
+    for (x, base, x_vault, base_vault) in [
+        (x, base, base_vault, quote_vault),
+        (base, x, quote_vault, base_vault),
+    ] {
+        let block = build(&state, x, base).unwrap();
+        assert_eq!(
+            listed(&block),
+            [
+                (
+                    pubkey!("goonuddtQRrWqqn5nFyczVKaie28f3kDkHWkHtURSLE"),
+                    false
+                ),
+                (base.mint, false),
+                (market, true),
+                (x_vault, true),
+                (base_vault, true),
+                (oracle, false),
+                (
+                    pubkey!("BNrK9LpEn65QA4TyBLVSMdngW3XHj3xLfFPwGdCBv8wV"),
+                    false
+                ),
+                (
+                    pubkey!("Sysvar1nstructions1111111111111111111111111"),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(block.venue(), Venue::GoonFi);
+    }
+    let error = |state: &[u8], base| build(state, x, base).unwrap_err().to_string();
+    // Another account of the program, at another length or discriminator.
+    for length in [2047, 2049] {
+        let mut other = state.clone();
+        other.resize(length, 0);
+        assert_eq!(error(&other, base), "invalid GoonFi v2 market");
+    }
+    let mut other = state.clone();
+    other[0] ^= 1;
+    assert_eq!(error(&other, base), "invalid GoonFi v2 market");
+    assert_eq!(
+        error(
+            &state,
+            MintAccounts::ata(&request.wallet, USDC, TOKEN).unwrap()
+        ),
+        "pool does not match the declared mint pair"
+    );
+    assert_eq!(
+        PoolAccounts::from_state(market, GOONFI_V2, &state, x, base, &[oracle], None)
+            .unwrap_err()
+            .to_string(),
+        "pool does not use arrays"
+    );
+}
+
+#[test]
+fn a_zerofi_block_lists_the_market_its_vaults_vault_states_authority_and_sysvar() {
+    let request = request();
+    let x = MintAccounts::ata(&request.wallet, Pubkey::new_unique(), TOKEN_2022).unwrap();
+    let base = request.settlement;
+    let [market, base_vault, quote_vault, base_state, quote_state, authority] =
+        [(); 6].map(|()| Pubkey::new_unique());
+    let state = zerofi_market(
+        [x.mint, base.mint],
+        [base_vault, quote_vault],
+        [base_state, quote_state],
+        authority,
+    );
+    let build = |state: &[u8], x: MintAccounts, base: MintAccounts| {
+        PoolAccounts::from_state(market, ZEROFI, state, x, base, &[], None)
+    };
+    // Vaults and vault states alike in X/base order.
+    for (x, base, x_vault, base_vault, x_state, base_state) in [
+        (x, base, base_vault, quote_vault, base_state, quote_state),
+        (base, x, quote_vault, base_vault, quote_state, base_state),
+    ] {
+        let block = build(&state, x, base).unwrap();
+        assert_eq!(
+            listed(&block),
+            [
+                (
+                    pubkey!("ZERor4xhbUycZ6gb9ntrhqscUcZmAbQDjEAtCf4hbZY"),
+                    false
+                ),
+                (base.mint, false),
+                (market, true),
+                (x_vault, true),
+                (base_vault, true),
+                (x_state, true),
+                (base_state, true),
+                (authority, false),
+                (
+                    pubkey!("Sysvar1nstructions1111111111111111111111111"),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(block.venue(), Venue::ZeroFi);
+    }
+    let error = |state: &[u8], base| build(state, x, base).unwrap_err().to_string();
+    let edited = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut state = state.clone();
+        edit(&mut state);
+        state
+    };
+    // Another length, another quote mode, or an unset vault state or
+    // authority.
+    let refused = [
+        ("short", edited(&|state| state.truncate(0x951f))),
+        ("long", edited(&|state| state.push(0))),
+        ("mode 3", edited(&|state| state[0x747] = 3)),
+        ("no base state", edited(&|state| state[0xa8..0xc8].fill(0))),
+        (
+            "no quote state",
+            edited(&|state| state[0xe8..0x108].fill(0)),
+        ),
+        ("no authority", edited(&|state| state[0x888..0x8a8].fill(0))),
+    ];
+    for (case, state) in &refused {
+        assert_eq!(error(state, base), "invalid ZeroFi mode-4 market", "{case}");
+    }
+    assert_eq!(
+        error(
+            &state,
+            MintAccounts::ata(&request.wallet, USDC, TOKEN).unwrap()
+        ),
+        "pool does not match the declared mint pair"
+    );
+    assert_eq!(
+        PoolAccounts::from_state(market, ZEROFI, &state, x, base, &[], Some(authority))
+            .unwrap_err()
+            .to_string(),
+        "pool does not use arrays"
+    );
+}
+
 #[test]
 fn a_damm_v2_pool_is_quoted_by_how_it_collects_fees() {
     let wallet = Pubkey::new_unique();
