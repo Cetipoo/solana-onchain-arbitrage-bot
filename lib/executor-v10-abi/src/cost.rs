@@ -1,6 +1,7 @@
-//! The executor's CU cost model: per-venue costs measured on SVM replays,
-//! and the fixed work around them. The program budgets its search with
-//! these, and clients size a transaction's limit with the same numbers.
+//! The executor's CU cost model: per-venue costs, measured on SVM replays
+//! except where a venue's comment says otherwise, and the fixed work around
+//! them. The program budgets its search with these, and clients size a
+//! transaction's limit with the same numbers.
 //!
 //! Every search charge is the work the native integer search measurably
 //! performs for that operation, with a margin of about a quarter over its
@@ -61,6 +62,12 @@ pub enum Venue {
     /// An Archer market's maker books, which the swap fills by price
     /// priority and splits pro rata at tied prices.
     Archer,
+    /// A GoonFi v2 market: an oracle-priced curve the executor quotes at the
+    /// program's default pricing class.
+    GoonFi,
+    /// A ZeroFi mode-4 market: an oracle-priced tiered curve the executor
+    /// quotes at lane 24, the lane an unclassified CPI caller gets.
+    ZeroFi,
 }
 
 /// One venue's work. `select` parses, validates and quotes a pool before the
@@ -92,29 +99,13 @@ impl Venue {
     #[inline(always)]
     pub const fn cost(self) -> VenueCost {
         match self {
-            Self::Manifest => VenueCost {
-                select: 2_500,
-                prepare: 800,
-                interval: 1_500,
-                load: 600,
-                search_crossing: 1_000,
-                bound: 200,
-                swap: 16_900,
-                crossing: 2_000,
-                token_2022: 8_000,
-            },
+            Self::Manifest => MANIFEST_COST,
             // The global's single transfer to the market and passing its
             // accounts add 1,500 to a swap; each global fill about 1,200.
             Self::ManifestGlobal => VenueCost {
-                select: 2_500,
-                prepare: 800,
-                interval: 1_500,
-                load: 600,
-                search_crossing: 1_000,
-                bound: 200,
                 swap: 19_000,
                 crossing: 3_500,
-                token_2022: 8_000,
+                ..MANIFEST_COST
             },
             Self::RaydiumAmm => VenueCost {
                 select: 3_300,
@@ -337,15 +328,35 @@ impl Venue {
             // `crossing` each book's fill after the first, whether at a new
             // price or a tied one.
             Self::Archer => VenueCost {
-                select: 2_500,
-                prepare: 800,
-                interval: 1_500,
-                load: 600,
-                search_crossing: 1_000,
-                bound: 200,
                 swap: 30_000,
                 crossing: 4_000,
                 token_2022: 8_000,
+                ..MANIFEST_COST
+            },
+            // `prepare`, `load`, `search_crossing` and `bound` are Manifest's.
+            // The swap leaves out `goonfi_listing_cu`, which the executor
+            // reserves apart and callers add (see `transaction_cu`).
+            // `token_2022` reuses Archer's surcharge; it is not measured for
+            // GoonFi.
+            Self::GoonFi => VenueCost {
+                select: 10_000,
+                interval: 2_700,
+                swap: 66_000,
+                crossing: 0,
+                token_2022: 8_000,
+                ..MANIFEST_COST
+            },
+            // `prepare`, `load`, `search_crossing` and `bound` are Manifest's;
+            // `select` and `interval` are provisional sizing reserves. The
+            // swap and `token_2022` cover every active mode-4 market's swap
+            // under LiteSVM.
+            Self::ZeroFi => VenueCost {
+                select: 10_000,
+                interval: 2_500,
+                swap: 47_000,
+                crossing: 0,
+                token_2022: 6_000,
+                ..MANIFEST_COST
             },
         }
     }
@@ -363,6 +374,21 @@ impl Venue {
         }
     }
 }
+
+/// Manifest's costs, which a market listing globals shares apart from its
+/// swap and crossing. Archer shares its search charges; GoonFi v2 and ZeroFi
+/// its preparation, loading, crossing search and bound.
+const MANIFEST_COST: VenueCost = VenueCost {
+    select: 2_500,
+    prepare: 800,
+    interval: 1_500,
+    load: 600,
+    search_crossing: 1_000,
+    bound: 200,
+    swap: 16_900,
+    crossing: 2_000,
+    token_2022: 8_000,
+};
 
 const CLMM_COST: VenueCost = VenueCost {
     select: 4_300,
@@ -500,6 +526,9 @@ pub const ARCHER_BOOK_CU: u32 = 2_000;
 /// Archer pool a transaction carries, including a deferred bid-reserve
 /// projection over all its levels.
 pub const ARCHER_BOOK_PARSE_CU: u32 = 6_000;
+/// A GoonFi v2 swap's work per byte of the instructions sysvar, whose every
+/// instruction and account it reads to classify its caller.
+const GOONFI_LISTING_BYTE_CU: u32 = 8;
 /// A swap paying our wallet makes one more token transfer: a DLMM host
 /// share of the protocol fee, or a DAMM v2 referral.
 pub const PAYOUT_CLAIM_CU: u32 = 3_500;
@@ -513,6 +542,12 @@ pub const DLMM_ORDER_BIN_CU: u32 = 3_600;
 /// the most a route converting into a legacy mint has; a fourth needs this.
 const FEE_PROJECTION_CU: u32 = 1_400;
 const HEADROOM_FEE_LEGS: u32 = 3;
+
+/// A GoonFi v2 swap's work, beyond its venue's, in a transaction whose
+/// instructions sysvar holds `sysvar_len` bytes.
+pub const fn goonfi_listing_cu(sysvar_len: usize) -> u32 {
+    (sysvar_len as u32).saturating_mul(GOONFI_LISTING_BYTE_CU)
+}
 
 impl VenueCost {
     /// The swap's extra work per Token-2022 mint it transfers, and ours.
@@ -582,12 +617,12 @@ pub fn route_work(legs: &[Venue]) -> RouteWork {
     work
 }
 
-/// Search and crossing allowance for a route's tick, bin and order-book legs,
-/// beyond one interval: the work to walk to a large trade's size and reserve
-/// its crossings, at the measured cost of a crossing. On a two-leg route the
-/// DLMM allowance funds about ten bins beside a product pool; it grew by ten
-/// bins' share of the crossing reserve's rise from 5,600 to 6,800, so the
-/// same walk still fits.
+/// Search and crossing allowance for a route's tick, bin, order-book and
+/// oracle-curve legs, beyond one interval: the work to walk to a large
+/// trade's size and reserve its crossings, at the measured cost of a
+/// crossing. On a two-leg route the DLMM allowance funds about ten bins
+/// beside a product pool; it grew by ten bins' share of the crossing
+/// reserve's rise from 5,600 to 6,800, so the same walk still fits.
 /// Concentrated and order-book allowances fund eight to ten ticks and about
 /// twenty levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,11 +631,18 @@ struct Allowance {
     /// Raydium CLMM and its forks, including Byreal's swap-dynamic-fee pools,
     /// fixed-fee Orca Whirlpool and DLMM Pro.
     concentrated: u32,
+    /// A GoonFi v2 curve's walk, which the search cannot end before the
+    /// curve's last step, and the snap to a run's best input: the least
+    /// swept value at which every replayed basket forgoes at most 1% of the
+    /// best profit a reference search finds.
+    goonfi: u32,
+    /// A ZeroFi mode-4 market's tiered curve walk.
+    zerofi: u32,
     /// An adaptive-fee Whirlpool, whose walk also traverses fee groups.
     adaptive_orca: u32,
     /// Manifest, with or without globals, and Archer.
     order_book: u32,
-    /// Each further leg that crosses ticks, bins or levels.
+    /// Each further leg that walks ticks, bins, levels or curve steps.
     extra_leg: u32,
 }
 
@@ -608,6 +650,8 @@ struct Allowance {
 const SHORT_ALLOWANCE: Allowance = Allowance {
     dlmm: 92_000,
     concentrated: 40_000,
+    goonfi: 82_000,
+    zerofi: 75_000,
     adaptive_orca: 40_000,
     order_book: 60_000,
     extra_leg: 20_000,
@@ -618,6 +662,8 @@ const SHORT_ALLOWANCE: Allowance = Allowance {
 const LONG_ALLOWANCE: Allowance = Allowance {
     dlmm: 124_000,
     concentrated: 32_000,
+    goonfi: 57_000,
+    zerofi: 66_000,
     // The least swept value at which replayed three-leg routes through an
     // adaptive Whirlpool kept their unconstrained profit.
     adaptive_orca: 83_000,
@@ -635,6 +681,8 @@ impl Allowance {
             | Venue::ByrealDynamicFee
             | Venue::Whirlpool
             | Venue::DlmmPro => Some(self.concentrated),
+            Venue::GoonFi => Some(self.goonfi),
+            Venue::ZeroFi => Some(self.zerofi),
             Venue::Manifest | Venue::ManifestGlobal | Venue::Archer => Some(self.order_book),
             _ => None,
         }
@@ -822,11 +870,13 @@ impl From<Venue> for Converter {
 /// CU a transaction needs for the executor to size and execute whichever
 /// route its groups allow at a large trade's size. A pool quoted in the
 /// conversion's mint trades through `converter`. Accounts the executor must
-/// create and the maker books an Archer pool lists are not known here:
-/// callers add `missing_ata_cu` for each such account, `ARCHER_BOOK_PARSE_CU`
-/// for each book of every Archer pool the transaction carries, and
-/// `ARCHER_BOOK_CU` for each book of the Archer pools of the route with the
-/// most. The executor never exceeds its budget.
+/// create, the maker books an Archer pool lists and the transaction's
+/// instructions sysvar are not known here: callers add `missing_ata_cu` for
+/// each such account and `ARCHER_BOOK_PARSE_CU` for each book of every Archer
+/// pool the transaction carries. They also add, for the route whose swaps
+/// cost the most, `ARCHER_BOOK_CU` for each book of its Archer pools and
+/// `goonfi_listing_cu` of the sysvar's length for each of its GoonFi pools.
+/// The executor never exceeds its budget.
 pub fn transaction_cu(
     groups: &[BasketGroup<'_>],
     converter: impl Into<Converter>,

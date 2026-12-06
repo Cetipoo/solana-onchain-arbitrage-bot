@@ -370,6 +370,8 @@ fn each_crossing_venue_draws_its_walks_allowance() {
         concentrated: 2,
         adaptive_orca: 3,
         order_book: 4,
+        goonfi: 5,
+        zerofi: 6,
         extra_leg: 0,
     };
     let of = |venue, adaptive_orca| {
@@ -392,6 +394,8 @@ fn each_crossing_venue_draws_its_walks_allowance() {
         (Venue::Manifest, false, Some(4)),
         (Venue::ManifestGlobal, false, Some(4)),
         (Venue::Archer, false, Some(4)),
+        (Venue::GoonFi, false, Some(5)),
+        (Venue::ZeroFi, false, Some(6)),
         (Venue::RaydiumAmm, false, None),
         (Venue::MeteoraDamm, false, None),
         (Venue::Pump, false, None),
@@ -412,6 +416,43 @@ fn each_crossing_venue_draws_its_walks_allowance() {
     ];
     for (venue, adaptive_orca, expected) in cases {
         assert_eq!(of(venue, adaptive_orca), expected, "{venue:?}");
+    }
+}
+
+#[test]
+fn goonfi_and_zerofi_legs_fund_their_walks() {
+    let leg = |venue| Leg {
+        venue,
+        token_2022_mints: 0,
+        pump_buy: None,
+        pump_quote_token_2022: false,
+        adaptive_orca: false,
+    };
+    let allowance = |allowance: Allowance, venues: &[Venue]| {
+        let mut legs = [leg(Venue::RaydiumAmm); 3];
+        for (slot, &venue) in legs.iter_mut().zip(venues) {
+            *slot = leg(venue);
+        }
+        allowance.for_route(&legs[..venues.len()])
+    };
+    let cpmm = Venue::RaydiumCpmm;
+    assert_eq!(allowance(SHORT_ALLOWANCE, &[cpmm, cpmm]), 0);
+    for (venue, short, long) in [
+        (Venue::GoonFi, 82_000, 57_000),
+        (Venue::ZeroFi, 75_000, 66_000),
+    ] {
+        assert_eq!(allowance(SHORT_ALLOWANCE, &[venue, cpmm]), short);
+        assert_eq!(allowance(LONG_ALLOWANCE, &[cpmm, venue, cpmm]), long);
+        // Beside a DLMM leg, whose allowance is larger, it adds an extra
+        // leg's.
+        assert_eq!(
+            allowance(SHORT_ALLOWANCE, &[venue, Venue::Dlmm]),
+            92_000 + 20_000
+        );
+        assert_eq!(
+            allowance(LONG_ALLOWANCE, &[venue, Venue::Dlmm, cpmm]),
+            124_000 + 8_000
+        );
     }
 }
 

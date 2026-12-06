@@ -59,9 +59,10 @@ fn message(
     blockhash: Hash,
 ) -> Result<v1::Message> {
     // A random margin makes each transaction unique, so resends under one
-    // blockhash are not deduplicated.
+    // blockhash are not deduplicated. The executor instruction is the
+    // message's only one, as `executor_cu` assumes.
     let limit = basket
-        .executor_cu()
+        .executor_cu()?
         .saturating_add(EXECUTOR_CU_MARGIN + rand::random::<u32>() % 1000)
         .min(MAX_COMPUTE_UNIT_LIMIT);
     Ok(v1::Message::try_compile_with_config(

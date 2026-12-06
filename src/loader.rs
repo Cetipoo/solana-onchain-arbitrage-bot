@@ -3,6 +3,7 @@ use crate::archer::{self, ARCHER};
 use crate::dlmm_pro::{self, DLMM_PRO};
 use crate::pump_fees::FeeRecipients;
 use crate::v10::{self as abi, MintAccounts, PoolAccounts};
+use crate::zerofi::{self, ZEROFI};
 use crate::{arrays, clmm};
 use anyhow::{bail, ensure, Context, Result};
 use solana_client::{
@@ -259,6 +260,10 @@ impl<'a> AccountLoader<'a> {
                 PoolAccounts::from_archer_state(pool, &state.data, x, base, &books)
             }
             DLMM_PRO => self.load_dlmm_pro(pool, &state, x, base),
+            ZEROFI => {
+                zerofi::check_market(&pool, &state.data, |key| self.fetched(key))?;
+                PoolAccounts::from_state(pool, ZEROFI, &state.data, x, base, &[], None)
+            }
             abi::CLMM | abi::PANCAKESWAP | abi::BYREAL => {
                 let clmm = clmm::Pool::decode(pool, &state.data)?;
                 let now = clock_unix_timestamp(&self.get(clock::ID)?)?;
@@ -433,6 +438,10 @@ fn pool_reads(pool: Pubkey, state: &Account) -> Result<Vec<Pubkey>> {
                 .collect()
         }
         abi::DLMM => vec![abi::dlmm_bitmap_extension(&pool)],
+        ZEROFI => {
+            let ([base_state, quote_state], authority) = zerofi::market_keys(&state.data)?;
+            vec![base_state, quote_state, authority]
+        }
         _ => vec![],
     })
 }
@@ -472,7 +481,7 @@ fn pump_global_config() -> Pubkey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v10::tests::price_update;
+    use crate::v10::tests::{goonfi_market, price_update, zerofi_market};
 
     fn account(owner: Pubkey, data: Vec<u8>) -> Account {
         Account {
@@ -743,5 +752,114 @@ mod tests {
             check(&plain, legacy, vec![]),
             Err(format!("account {extension} was not prefetched"))
         );
+    }
+
+    /// The executor rejects a transaction listing a vault state that is not
+    /// ZeroFi's at its exact length, or a shorter authority, and quotes
+    /// nothing from a market that is not quoting. ZeroFi fails swaps
+    /// through a market whose mode-4 extension is disabled.
+    #[test]
+    fn a_zerofi_market_is_checked_against_its_vault_states_and_authority() {
+        let rpc = RpcClient::new_mock("succeeds".to_string());
+        let wallet = Pubkey::new_unique();
+        let x = MintAccounts::ata(&wallet, Pubkey::new_unique(), abi::TOKEN).unwrap();
+        let sol = MintAccounts::ata(&wallet, abi::SOL, abi::TOKEN).unwrap();
+        let [pool, base_state, quote_state, authority] = [(); 4].map(|()| Pubkey::new_unique());
+        let data = zerofi_market(
+            [x.mint, sol.mint],
+            [Pubkey::new_unique(), Pubkey::new_unique()],
+            [base_state, quote_state],
+            authority,
+        );
+        assert_eq!(
+            pool_reads(pool, &account(ZEROFI, data.clone())).unwrap(),
+            [base_state, quote_state, authority]
+        );
+        let load = |data: &[u8], [base, quote]: [Option<Account>; 2], authority_account| {
+            AccountLoader::with_accounts(
+                &rpc,
+                &[
+                    (pool, Some(account(ZEROFI, data.to_vec()))),
+                    (base_state, base),
+                    (quote_state, quote),
+                    (authority, authority_account),
+                ],
+            )
+            .load_pool(pool, x, sol, wallet)
+            .map(|block| block.venue())
+            .map_err(|error| error.to_string())
+        };
+        let vault_state = || Some(account(ZEROFI, vec![0; 0x430]));
+        let authority_of = |len| Some(account(Pubkey::new_unique(), vec![0; len]));
+        for len in [0x40, 0x41] {
+            assert_eq!(
+                load(&data, [vault_state(), vault_state()], authority_of(len)),
+                Ok(executor_v10_abi::Venue::ZeroFi)
+            );
+        }
+        let mut disabled = data.clone();
+        disabled[0x744] = 0;
+        assert_eq!(
+            load(
+                &disabled,
+                [vault_state(), vault_state()],
+                authority_of(0x40)
+            ),
+            Err(format!("ZeroFi market {pool} is not quoting"))
+        );
+        let mut extension_disabled = data.clone();
+        extension_disabled[0x10c] = 1;
+        assert_eq!(
+            load(
+                &extension_disabled,
+                [vault_state(), vault_state()],
+                authority_of(0x40)
+            ),
+            Err(format!(
+                "ZeroFi market {pool} has its mode-4 extension disabled"
+            ))
+        );
+        let invalid_state = format!("ZeroFi market {pool} has a missing or invalid vault state");
+        for bad in [
+            None,
+            Some(account(Pubkey::new_unique(), vec![0; 0x430])),
+            Some(account(ZEROFI, vec![0; 0x42f])),
+            Some(account(ZEROFI, vec![0; 0x431])),
+        ] {
+            for states in [[bad.clone(), vault_state()], [vault_state(), bad.clone()]] {
+                assert_eq!(
+                    load(&data, states, authority_of(0x40)),
+                    Err(invalid_state.clone())
+                );
+            }
+        }
+        let short_authority = format!("ZeroFi market {pool} has a missing or short authority");
+        for bad in [None, authority_of(0x3f)] {
+            assert_eq!(
+                load(&data, [vault_state(), vault_state()], bad),
+                Err(short_authority.clone())
+            );
+        }
+    }
+
+    /// A GoonFi market loads from its own account alone.
+    #[test]
+    fn a_goonfi_market_reads_nothing_else() {
+        let rpc = RpcClient::new_mock("succeeds".to_string());
+        let wallet = Pubkey::new_unique();
+        let x = MintAccounts::ata(&wallet, Pubkey::new_unique(), abi::TOKEN).unwrap();
+        let sol = MintAccounts::ata(&wallet, abi::SOL, abi::TOKEN).unwrap();
+        let pool = Pubkey::new_unique();
+        let data = goonfi_market(
+            [x.mint, sol.mint],
+            [Pubkey::new_unique(), Pubkey::new_unique()],
+            Pubkey::new_unique(),
+        );
+        let state = account(crate::goonfi_v2::GOONFI_V2, data);
+        assert_eq!(pool_reads(pool, &state).unwrap(), []);
+        let block = AccountLoader::with_accounts(&rpc, &[(pool, Some(state))])
+            .load_pool(pool, x, sol, wallet)
+            .unwrap();
+        assert_eq!(block.venue(), executor_v10_abi::Venue::GoonFi);
     }
 }
