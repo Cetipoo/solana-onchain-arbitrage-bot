@@ -771,6 +771,10 @@ mod tests {
             [base_state, quote_state],
             authority,
         );
+        assert_eq!(
+            pool_reads(pool, &account(ZEROFI, data.clone())).unwrap(),
+            [base_state, quote_state, authority]
+        );
         let load = |data: &[u8], [base, quote]: [Option<Account>; 2], authority_account| {
             AccountLoader::with_accounts(
                 &rpc,

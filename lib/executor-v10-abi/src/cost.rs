@@ -333,6 +333,7 @@ impl Venue {
                 token_2022: 8_000,
                 ..MANIFEST_COST
             },
+            // `prepare`, `load`, `search_crossing` and `bound` are Manifest's.
             // The swap leaves out `goonfi_listing_cu`, which the executor
             // reserves apart and callers add (see `transaction_cu`).
             // `token_2022` reuses Archer's surcharge; it is not measured for
@@ -345,6 +346,7 @@ impl Venue {
                 token_2022: 8_000,
                 ..MANIFEST_COST
             },
+            // `prepare`, `load`, `search_crossing` and `bound` are Manifest's;
             // `select` and `interval` are provisional sizing reserves. The
             // swap and `token_2022` cover every active mode-4 market's swap
             // under LiteSVM.
