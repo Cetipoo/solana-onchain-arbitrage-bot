@@ -5,7 +5,7 @@ use crate::loader::AccountLoader;
 use crate::v10::{
     self as abi, ConversionAccounts, DirectGroup, MarketGroup, MintAccounts, PoolAccounts,
 };
-use crate::{archer, goonfi_v2};
+use crate::{archer, denali, goonfi_v2};
 use anyhow::{bail, ensure, Context, Result};
 use executor_v10_abi::cost::{
     each_route_pools, transaction_cu, BasketGroup, BasketPool, DEFAULT_CONVERTER,
@@ -506,7 +506,12 @@ impl Basket {
         let goonfi_listing = goonfi_v2::listing_cu(&self.instruction(MAX_COMPUTE_UNIT_LIMIT)?);
         Ok(
             transaction_cu(&groups, converter, self.header.use_flashloan)
-                + swap_extra_cu(&shapes, &groups, goonfi_listing),
+                + swap_extra_cu(
+                    &shapes,
+                    &groups,
+                    self.conversion.as_ref().map(|c| &c.pool),
+                    goonfi_listing,
+                ),
         )
     }
 
@@ -554,17 +559,24 @@ impl Basket {
 }
 
 /// The swap work `transaction_cu` leaves to its caller: admitting the Archer
-/// books of every pool the transaction lists, then the costliest route's
-/// Archer book fills and GoonFi sysvar listings, `goonfi_listing` each, since
-/// a transaction executes one route. `groups` are the `shapes`' costs, in the
-/// same order.
-fn swap_extra_cu(shapes: &[Shape<'_>], groups: &[BasketGroup<'_>], goonfi_listing: u32) -> u32 {
-    let parse_cu = archer::parse_cu(
+/// books and deriving the Denali oracle PDAs of every pool the transaction
+/// lists, then the costliest route's Archer book fills and GoonFi sysvar
+/// listings, `goonfi_listing` each, since a transaction executes one route.
+/// `groups` are the `shapes`' costs, in the same order.
+fn swap_extra_cu(
+    shapes: &[Shape<'_>],
+    groups: &[BasketGroup<'_>],
+    conversion: Option<&PoolAccounts>,
+    goonfi_listing: u32,
+) -> u32 {
+    let blocks = || {
         shapes
             .iter()
             .flat_map(|shape| shape.pools.iter().copied())
-            .map(PoolAccounts::accounts),
-    );
+            .chain(conversion)
+            .map(PoolAccounts::accounts)
+    };
+    let parse_cu = archer::parse_cu(blocks()) + denali::parse_cu(blocks());
     let swap_cu = |pool: &PoolAccounts| match pool.venue() {
         Venue::Archer => archer::swap_cu(pool.accounts()),
         Venue::GoonFi => goonfi_listing,
@@ -594,7 +606,9 @@ mod tests {
     use super::*;
     use crate::hylo::{tests as hylo_state, HYLO_EXCHANGE, HYUSD, XSOL};
     use crate::v10::PoolKeys;
-    use executor_v10_abi::cost::{goonfi_listing_cu, ARCHER_BOOK_CU, ARCHER_BOOK_PARSE_CU};
+    use executor_v10_abi::cost::{
+        goonfi_listing_cu, ARCHER_BOOK_CU, ARCHER_BOOK_PARSE_CU, DENALI_ORACLE_PDA_REJECT_CU,
+    };
     use solana_client::rpc_client::RpcClient;
     use solana_sdk::account::Account;
 
@@ -1120,5 +1134,97 @@ mod tests {
         for adaptive_fee in [Some(true), None] {
             assert_eq!(cu(adaptive_fee), fixed + 5_700 + 285, "{adaptive_fee:?}");
         }
+    }
+
+    /// Every Denali pool listed in a basket adds its oracle PDA bump
+    /// rejection CU to `executor_cu`.
+    #[test]
+    fn denali_pools_add_oracle_pda_parse_cu() {
+        let wallet = Pubkey::new_unique();
+        let target = mint(wallet, Pubkey::new_unique());
+        let sol = mint(wallet, abi::SOL);
+        let usdc = mint(wallet, abi::USDC);
+        let market_with_rejected_bump = |seed: u8| {
+            for n in 0u32.. {
+                let mut bytes = [seed; 32];
+                bytes[..4].copy_from_slice(&n.to_le_bytes());
+                let key = Pubkey::new_from_array(bytes);
+                if denali::oracle_with_bump(&key).1 < 255 {
+                    return key;
+                }
+            }
+            unreachable!()
+        };
+        let denali_pool = |market, x, base| {
+            PoolAccounts::from_keys(
+                market,
+                x,
+                base,
+                [Pubkey::new_unique(), Pubkey::new_unique()],
+                PoolKeys::Denali,
+            )
+            .unwrap()
+        };
+        let pda_cu = |key: Pubkey| {
+            DENALI_ORACLE_PDA_REJECT_CU * (255 - u32::from(denali::oracle_with_bump(&key).1))
+        };
+        let (m0, m1, m_conv) = (
+            market_with_rejected_bump(1),
+            market_with_rejected_bump(2),
+            market_with_rejected_bump(3),
+        );
+        assert!(pda_cu(m0) > 0 && pda_cu(m1) > 0 && pda_cu(m_conv) > 0);
+        let pool = |venue, settlement_quoted| BasketPool {
+            venue,
+            settlement_quoted,
+            pump_quote_is_base: None,
+            adaptive_fee: None,
+        };
+        let direct = basket(
+            wallet,
+            target,
+            vec![denali_pool(m0, target, sol), denali_pool(m1, target, sol)],
+            None,
+        );
+        let base_cu = transaction_cu(
+            &[BasketGroup {
+                bridges: 0,
+                pools: &[pool(Venue::Denali, true), pool(Venue::Denali, true)],
+                target_token_2022: false,
+                base_token_2022: false,
+            }],
+            DEFAULT_CONVERTER,
+            false,
+        );
+        assert_eq!(
+            direct.executor_cu().unwrap(),
+            base_cu + pda_cu(m0) + pda_cu(m1)
+        );
+        let converting = basket(
+            wallet,
+            target,
+            vec![cpmm(target, sol), cpmm(target, usdc)],
+            Some(ConversionAccounts {
+                quote: usdc,
+                pool: denali_pool(m_conv, usdc, sol),
+            }),
+        );
+        let conv_base = transaction_cu(
+            &[BasketGroup {
+                bridges: 0,
+                pools: &[
+                    pool(Venue::RaydiumCpmm, true),
+                    pool(Venue::RaydiumCpmm, false),
+                ],
+                target_token_2022: false,
+                base_token_2022: false,
+            }],
+            Venue::Denali,
+            false,
+        );
+        assert_eq!(
+            converting.executor_cu().unwrap(),
+            conv_base + pda_cu(m_conv)
+        );
     }
 }

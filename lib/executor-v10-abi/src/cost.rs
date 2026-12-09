@@ -68,6 +68,8 @@ pub enum Venue {
     /// A ZeroFi mode-4 market: an oracle-priced tiered curve the executor
     /// quotes at lane 24, the lane an unclassified CPI caller gets.
     ZeroFi,
+    /// A Denali market: an oracle-priced piecewise-linear bucket curve.
+    Denali,
 }
 
 /// One venue's work. `select` parses, validates and quotes a pool before the
@@ -358,6 +360,17 @@ impl Venue {
                 token_2022: 6_000,
                 ..MANIFEST_COST
             },
+            // `prepare`, `load`, `search_crossing` and `bound` are Manifest's;
+            // `select` and `interval` match ZeroFi. The swap, crossing and
+            // Token-2022 reserves cover Denali swaps under LiteSVM.
+            Self::Denali => VenueCost {
+                select: 10_000,
+                interval: 2_500,
+                swap: 95_000,
+                crossing: 11_000,
+                token_2022: 16_000,
+                ..MANIFEST_COST
+            },
         }
     }
 
@@ -376,8 +389,8 @@ impl Venue {
 }
 
 /// Manifest's costs, which a market listing globals shares apart from its
-/// swap and crossing. Archer shares its search charges; GoonFi v2 and ZeroFi
-/// its preparation, loading, crossing search and bound.
+/// swap and crossing. Archer shares its search charges; GoonFi v2, ZeroFi and
+/// Denali its preparation, loading, crossing search and bound.
 const MANIFEST_COST: VenueCost = VenueCost {
     select: 2_500,
     prepare: 800,
@@ -526,6 +539,8 @@ pub const ARCHER_BOOK_CU: u32 = 2_000;
 /// Archer pool a transaction carries, including a deferred bid-reserve
 /// projection over all its levels.
 pub const ARCHER_BOOK_PARSE_CU: u32 = 6_000;
+/// Each rejected bump during Denali's canonical oracle PDA derivation.
+pub const DENALI_ORACLE_PDA_REJECT_CU: u32 = 1_500;
 /// A GoonFi v2 swap's work per byte of the instructions sysvar, whose every
 /// instruction and account it reads to classify its caller.
 const GOONFI_LISTING_BYTE_CU: u32 = 8;
@@ -638,6 +653,8 @@ struct Allowance {
     goonfi: u32,
     /// A ZeroFi mode-4 market's tiered curve walk.
     zerofi: u32,
+    /// A Denali market's piecewise-linear bucket walk.
+    denali: u32,
     /// An adaptive-fee Whirlpool, whose walk also traverses fee groups.
     adaptive_orca: u32,
     /// Manifest, with or without globals, and Archer.
@@ -652,6 +669,7 @@ const SHORT_ALLOWANCE: Allowance = Allowance {
     concentrated: 40_000,
     goonfi: 82_000,
     zerofi: 75_000,
+    denali: 160_000,
     adaptive_orca: 40_000,
     order_book: 60_000,
     extra_leg: 20_000,
@@ -664,6 +682,7 @@ const LONG_ALLOWANCE: Allowance = Allowance {
     concentrated: 32_000,
     goonfi: 57_000,
     zerofi: 66_000,
+    denali: 170_000,
     // The least swept value at which replayed three-leg routes through an
     // adaptive Whirlpool kept their unconstrained profit.
     adaptive_orca: 83_000,
@@ -683,6 +702,7 @@ impl Allowance {
             | Venue::DlmmPro => Some(self.concentrated),
             Venue::GoonFi => Some(self.goonfi),
             Venue::ZeroFi => Some(self.zerofi),
+            Venue::Denali => Some(self.denali),
             Venue::Manifest | Venue::ManifestGlobal | Venue::Archer => Some(self.order_book),
             _ => None,
         }
@@ -870,13 +890,15 @@ impl From<Venue> for Converter {
 /// CU a transaction needs for the executor to size and execute whichever
 /// route its groups allow at a large trade's size. A pool quoted in the
 /// conversion's mint trades through `converter`. Accounts the executor must
-/// create, the maker books an Archer pool lists and the transaction's
-/// instructions sysvar are not known here: callers add `missing_ata_cu` for
-/// each such account and `ARCHER_BOOK_PARSE_CU` for each book of every Archer
-/// pool the transaction carries. They also add, for the route whose swaps
-/// cost the most, `ARCHER_BOOK_CU` for each book of its Archer pools and
-/// `goonfi_listing_cu` of the sysvar's length for each of its GoonFi pools.
-/// The executor never exceeds its budget.
+/// create, the maker books an Archer pool lists, each Denali pool's oracle PDA
+/// bump and the transaction's instructions sysvar are not known here: callers
+/// add `missing_ata_cu` for each such account, `ARCHER_BOOK_PARSE_CU` for each
+/// book of every Archer pool the transaction carries, and
+/// `DENALI_ORACLE_PDA_REJECT_CU` per rejected bump of every Denali pool's
+/// oracle PDA. They also add, for the route whose swaps cost the most,
+/// `ARCHER_BOOK_CU` for each book of its Archer pools and `goonfi_listing_cu`
+/// of the sysvar's length for each of its GoonFi pools. The executor never
+/// exceeds its budget.
 pub fn transaction_cu(
     groups: &[BasketGroup<'_>],
     converter: impl Into<Converter>,

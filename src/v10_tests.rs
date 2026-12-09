@@ -1453,6 +1453,107 @@ fn a_zerofi_block_lists_the_market_its_vaults_vault_states_authority_and_sysvar(
     );
 }
 
+/// A tradable Denali market of `pair[0]` priced in `pair[1]`, its vaults in
+/// the same order.
+pub(crate) fn denali_market(pair: [Pubkey; 2], vaults: [Pubkey; 2]) -> Vec<u8> {
+    let mut state = vec![0; 517];
+    state[..8].copy_from_slice(&[0xdb, 0xbe, 0xd5, 0x37, 0x00, 0xe3, 0xc6, 0x9a]);
+    for (offset, key) in [
+        (72, pair[0]),
+        (104, pair[1]),
+        (136, vaults[0]),
+        (168, vaults[1]),
+    ] {
+        state[offset..offset + 32].copy_from_slice(key.as_ref());
+    }
+    state[200] = 8;
+    state[201] = 6;
+    state[203..211].copy_from_slice(&1_000_000u64.to_le_bytes());
+    state[211..219].copy_from_slice(&1_000_000u64.to_le_bytes());
+    state[283..291].copy_from_slice(&10_000u64.to_le_bytes());
+    state[305] = 1;
+    state[306..314].copy_from_slice(&1_000u64.to_le_bytes());
+    state
+}
+
+#[test]
+fn a_denali_block_lists_the_market_its_vaults_oracle_config_and_event_authority() {
+    let request = request();
+    let x = MintAccounts::ata(&request.wallet, Pubkey::new_unique(), TOKEN_2022).unwrap();
+    let base = request.settlement;
+    let [market, base_vault, quote_vault] = [(); 3].map(|()| Pubkey::new_unique());
+    let state = denali_market([x.mint, base.mint], [base_vault, quote_vault]);
+    let build = |state: &[u8], x: MintAccounts, base: MintAccounts| {
+        PoolAccounts::from_state(market, DENALI, state, x, base, &[], None)
+    };
+    let oracle_program = pubkey!("DZNTS5ujuiyx1mazqCPdYPzEyE2VrTPPb6QbqBUftJbY");
+    let (oracle, bump) =
+        Pubkey::find_program_address(&[b"oracle", market.as_ref()], &oracle_program);
+    for (x, base, x_vault, base_vault) in [
+        (x, base, base_vault, quote_vault),
+        (base, x, quote_vault, base_vault),
+    ] {
+        let block = build(&state, x, base).unwrap();
+        assert_eq!(
+            listed(&block),
+            [
+                (
+                    pubkey!("DNL1tgEj3nJovHw9jtyCCQD3arssCJzkmpDizknwzey4"),
+                    false
+                ),
+                (base.mint, false),
+                (market, true),
+                (x_vault, true),
+                (base_vault, true),
+                (oracle, false),
+                (
+                    pubkey!("46TF9vo4oqnLuY7LrueQybyJoLsgMeauUhTHFYfcgFyJ"),
+                    false
+                ),
+                (
+                    pubkey!("3uT9abA5xgW3a499E4Qq5b19Dhy7jMmWFBEkcrW4twXd"),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(block.venue(), Venue::Denali);
+        assert_eq!(
+            denali::parse_cu([block.accounts()]),
+            executor_v10_abi::cost::DENALI_ORACLE_PDA_REJECT_CU * (255 - u32::from(bump))
+        );
+    }
+    let error = |state: &[u8], base| build(state, x, base).unwrap_err().to_string();
+    let edited = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut state = state.clone();
+        edit(&mut state);
+        state
+    };
+    for (case, bad) in [
+        ("short", edited(&|s| s.truncate(516))),
+        ("long", edited(&|s| s.push(0))),
+        ("bad discriminator", edited(&|s| s[0] ^= 1)),
+        ("zero buckets", edited(&|s| s[305] = 0)),
+    ] {
+        assert_eq!(error(&bad, base), "invalid Denali market", "{case}");
+    }
+    assert_eq!(
+        error(
+            &state,
+            MintAccounts::ata(&request.wallet, USDC, TOKEN).unwrap()
+        ),
+        "pool does not match the declared mint pair"
+    );
+    let array = Pubkey::new_unique();
+    for (arrays, bitmap) in [(&[array][..], None), (&[][..], Some(array))] {
+        assert_eq!(
+            PoolAccounts::from_state(market, DENALI, &state, x, base, arrays, bitmap)
+                .unwrap_err()
+                .to_string(),
+            "pool does not use arrays"
+        );
+    }
+}
+
 #[test]
 fn a_damm_v2_pool_is_quoted_by_how_it_collects_fees() {
     let wallet = Pubkey::new_unique();

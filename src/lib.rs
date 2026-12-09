@@ -4,6 +4,7 @@ pub mod ata;
 pub mod bot;
 mod clmm;
 pub mod config;
+mod denali;
 mod dlmm_pro;
 mod goonfi_v2;
 mod hylo;

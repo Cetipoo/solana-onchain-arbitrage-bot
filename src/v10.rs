@@ -1,6 +1,7 @@
 //! V10 instruction builder for the on-chain arbitrage program.
 use crate::{
     archer::{self, ARCHER},
+    denali::{self, DENALI},
     dlmm_pro::{self, DLMM_PRO, DLMM_PRO_EVENT_AUTHORITY, DLMM_PRO_POOL_AUTHORITY},
     goonfi_v2::{self, GOONFI_V2},
     hylo::{HyloPool, HYLO_EXCHANGE, HYLO_STABILITY},
@@ -481,6 +482,10 @@ impl PoolPair {
                 ensure!(zerofi::is_market(data), "invalid ZeroFi mode-4 market");
                 zerofi::MARKET_PAIR
             }
+            DENALI => {
+                ensure!(denali::is_market(data), "invalid Denali market");
+                denali::MARKET_PAIR
+            }
             FUTARCHY => {
                 // A live proposal splits the Dao's liquidity into spot, pass
                 // and fail pools, which the executor does not trade.
@@ -576,6 +581,7 @@ pub enum PoolKeys<'a> {
         vault_states: [Pubkey; 2],
         authority: Pubkey,
     },
+    Denali,
 }
 impl PoolKeys<'_> {
     fn program(self) -> Pubkey {
@@ -592,6 +598,7 @@ impl PoolKeys<'_> {
             Self::Archer { .. } => ARCHER,
             Self::GoonFi { .. } => GOONFI_V2,
             Self::ZeroFi { .. } => ZEROFI,
+            Self::Denali => DENALI,
         }
     }
 
@@ -613,6 +620,7 @@ impl PoolKeys<'_> {
             Self::Archer { .. } => Venue::Archer,
             Self::GoonFi { .. } => Venue::GoonFi,
             Self::ZeroFi { .. } => Venue::ZeroFi,
+            Self::Denali => Venue::Denali,
         }
     }
 }
@@ -1082,6 +1090,7 @@ impl PoolAccounts {
                     authority,
                 }
             }
+            DENALI => PoolKeys::Denali,
             _ => bail!("unsupported V10 pool program"),
         };
         Self::from_keys(pool, x, base, [x_vault, base_vault], keys)
@@ -1186,6 +1195,16 @@ impl PoolAccounts {
                     AccountMeta::new(base_vault_state, false),
                     AccountMeta::new_readonly(authority, false),
                     AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                ]);
+            }
+            PoolKeys::Denali => {
+                accounts.extend([
+                    AccountMeta::new(pool, false),
+                    AccountMeta::new(x_vault, false),
+                    AccountMeta::new(base_vault, false),
+                    AccountMeta::new_readonly(denali::oracle(&pool), false),
+                    AccountMeta::new_readonly(denali::DENALI_CONFIG, false),
+                    AccountMeta::new_readonly(denali::DENALI_EVENT_AUTHORITY, false),
                 ]);
             }
             PoolKeys::Raydium => {

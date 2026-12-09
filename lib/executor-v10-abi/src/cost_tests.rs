@@ -372,6 +372,7 @@ fn each_crossing_venue_draws_its_walks_allowance() {
         order_book: 4,
         goonfi: 5,
         zerofi: 6,
+        denali: 7,
         extra_leg: 0,
     };
     let of = |venue, adaptive_orca| {
@@ -396,6 +397,7 @@ fn each_crossing_venue_draws_its_walks_allowance() {
         (Venue::Archer, false, Some(4)),
         (Venue::GoonFi, false, Some(5)),
         (Venue::ZeroFi, false, Some(6)),
+        (Venue::Denali, false, Some(7)),
         (Venue::RaydiumAmm, false, None),
         (Venue::MeteoraDamm, false, None),
         (Venue::Pump, false, None),
@@ -454,6 +456,64 @@ fn goonfi_and_zerofi_legs_fund_their_walks() {
             124_000 + 8_000
         );
     }
+}
+
+#[test]
+fn denali_legs_fund_their_walk_and_token_2022_transfers() {
+    let leg = |venue, token_2022_mints| Leg {
+        venue,
+        token_2022_mints,
+        pump_buy: None,
+        pump_quote_token_2022: false,
+        adaptive_orca: false,
+    };
+    let work_sum = |venues: &[Venue]| {
+        let w = route_work(venues);
+        w.preparation + w.search + w.interval + w.execution
+    };
+    let (denali, cpmm, dlmm) = (Venue::Denali, Venue::RaydiumCpmm, Venue::Dlmm);
+
+    let cpmm_route = route_cu(&[leg(cpmm, 0), leg(cpmm, 0)]);
+    let dn_cpmm = route_cu(&[leg(denali, 0), leg(cpmm, 0)]);
+    assert_eq!(
+        dn_cpmm - cpmm_route,
+        (work_sum(&[denali, cpmm]) - work_sum(&[cpmm, cpmm])) + SHORT_ALLOWANCE.denali
+    );
+    // Denali's allowance exceeds DLMM's, so a Denali+DLMM route draws
+    // Denali's allowance plus an extra leg's.
+    let dlmm_cpmm = route_cu(&[leg(dlmm, 0), leg(cpmm, 0)]);
+    assert_eq!(
+        route_cu(&[leg(denali, 0), leg(dlmm, 0)]) - dlmm_cpmm,
+        (work_sum(&[denali, dlmm]) - work_sum(&[cpmm, dlmm]))
+            + (SHORT_ALLOWANCE.denali - SHORT_ALLOWANCE.dlmm)
+            + SHORT_ALLOWANCE.extra_leg
+    );
+    let dlmm_cpmm_3 = route_cu(&[leg(dlmm, 0), leg(cpmm, 0), leg(cpmm, 0)]);
+    assert_eq!(
+        route_cu(&[leg(denali, 0), leg(dlmm, 0), leg(cpmm, 0)]) - dlmm_cpmm_3,
+        (work_sum(&[denali, dlmm, cpmm]) - work_sum(&[cpmm, dlmm, cpmm]))
+            + (denali.cost().load - cpmm.cost().load)
+            + (LONG_ALLOWANCE.denali - LONG_ALLOWANCE.dlmm)
+            + LONG_ALLOWANCE.extra_leg
+    );
+    assert_eq!(
+        route_cu(&[leg(denali, 1), leg(cpmm, 0)]) - dn_cpmm,
+        denali.cost().token_2022_cu()
+    );
+    assert_eq!(
+        route_cu(&[leg(denali, 2), leg(cpmm, 0)]) - dn_cpmm,
+        2 * denali.cost().token_2022_cu()
+    );
+
+    let dn_direct = fit(&[pool(denali), pool(cpmm)], false).0;
+    let dn_direct_t22 = fit(&[pool(denali), pool(cpmm)], true).0;
+    assert_eq!(
+        dn_direct_t22 - dn_direct,
+        TOKEN_2022_MINT_CU + denali.cost().token_2022_cu() + cpmm.cost().token_2022_cu()
+    );
+    let mut dn_converted = pool(denali);
+    dn_converted.settlement_quoted = false;
+    assert!(fit(&[dn_converted, pool(cpmm)], false).0 > dn_direct);
 }
 
 #[test]

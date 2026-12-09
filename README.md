@@ -72,6 +72,7 @@ Use the **full featured production bot** instead:
 - Archer (the bot lists up to 19 of the maker books each market's aggregator admits: the most recently updated, in address order)
 - GoonFi v2
 - ZeroFi mode-4 markets
+- Denali
 - Hylo: every conversion the program trades, each configured by the account that pools it:
   - hyUSD/USDC: `CMNPACEDebyvNJDgBxRc5fbScF8kmx52ZPBY4Cu4wuwS`
   - sHYUSD/hyUSD (Stability Pool): `2jk7miWrsTbt5hUSaCXPkEQPvuUMgbFLpgMzMQw3Z6ar`

@@ -1,5 +1,6 @@
 //! Batched, memoized account reads for building each mint's pools.
 use crate::archer::{self, ARCHER};
+use crate::denali::{self, DENALI};
 use crate::dlmm_pro::{self, DLMM_PRO};
 use crate::pump_fees::FeeRecipients;
 use crate::v10::{self as abi, MintAccounts, PoolAccounts};
@@ -264,6 +265,14 @@ impl<'a> AccountLoader<'a> {
                 zerofi::check_market(&pool, &state.data, |key| self.fetched(key))?;
                 PoolAccounts::from_state(pool, ZEROFI, &state.data, x, base, &[], None)
             }
+            DENALI => {
+                let last_restart = self
+                    .fetched(&LAST_RESTART_SLOT)?
+                    .map(last_restart_slot)
+                    .transpose()?;
+                denali::check_market(&pool, &state.data, last_restart, |key| self.fetched(key))?;
+                PoolAccounts::from_state(pool, DENALI, &state.data, x, base, &[], None)
+            }
             abi::CLMM | abi::PANCAKESWAP | abi::BYREAL => {
                 let clmm = clmm::Pool::decode(pool, &state.data)?;
                 let now = clock_unix_timestamp(&self.get(clock::ID)?)?;
@@ -442,6 +451,16 @@ fn pool_reads(pool: Pubkey, state: &Account) -> Result<Vec<Pubkey>> {
             let ([base_state, quote_state], authority) = zerofi::market_keys(&state.data)?;
             vec![base_state, quote_state, authority]
         }
+        DENALI => {
+            let pair = abi::PoolPair::read(state.owner, &state.data)?;
+            vec![
+                denali::oracle(&pool),
+                denali::DENALI_CONFIG,
+                pair.mints[0],
+                pair.mints[1],
+                LAST_RESTART_SLOT,
+            ]
+        }
         _ => vec![],
     })
 }
@@ -458,7 +477,7 @@ fn clock_unix_timestamp(account: &Account) -> Result<i64> {
     Ok(i64::from_le_bytes(abi::read(clock, 32)?))
 }
 
-/// The Archer aggregator skips books updated at or before this slot.
+/// The cluster's last restart slot, checked by Archer and Denali.
 fn last_restart_slot(account: &Account) -> Result<u64> {
     let slot = sysvar_data(account, "LastRestartSlot", 8)?;
     Ok(u64::from_le_bytes(abi::read(slot, 0)?))
@@ -481,7 +500,7 @@ fn pump_global_config() -> Pubkey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v10::tests::{goonfi_market, price_update, zerofi_market};
+    use crate::v10::tests::{denali_market, goonfi_market, price_update, zerofi_market};
 
     fn account(owner: Pubkey, data: Vec<u8>) -> Account {
         Account {
@@ -861,5 +880,162 @@ mod tests {
             .load_pool(pool, x, sol, wallet)
             .unwrap();
         assert_eq!(block.venue(), executor_v10_abi::Venue::GoonFi);
+    }
+
+    #[test]
+    fn a_denali_market_is_checked_against_its_oracle_config_restart_and_mints() {
+        let rpc = RpcClient::new_mock("succeeds".to_string());
+        let wallet = Pubkey::new_unique();
+        let x = MintAccounts::ata(&wallet, Pubkey::new_unique(), abi::TOKEN).unwrap();
+        let sol = MintAccounts::ata(&wallet, abi::SOL, abi::TOKEN).unwrap();
+        let market = Pubkey::new_unique();
+        let oracle = denali::oracle(&market);
+        let config = denali::DENALI_CONFIG;
+        let data = denali_market(
+            [x.mint, sol.mint],
+            [Pubkey::new_unique(), Pubkey::new_unique()],
+        );
+        assert_eq!(
+            pool_reads(market, &account(DENALI, data.clone())).unwrap(),
+            [oracle, config, x.mint, sol.mint, LAST_RESTART_SLOT]
+        );
+
+        let mut oracle_data = vec![0u8; denali::ORACLE_LEN];
+        oracle_data[..8].copy_from_slice(&denali::ORACLE_DISCRIMINATOR);
+        oracle_data[64..80].copy_from_slice(&(1u128 << 64).to_le_bytes());
+        oracle_data[80..88].copy_from_slice(&500u64.to_le_bytes());
+        let valid_oracle = account(denali::DENALI_ORACLE, oracle_data);
+
+        let mut config_data = vec![0u8; denali::CONFIG_LEN];
+        config_data[..8].copy_from_slice(&denali::CONFIG_DISCRIMINATOR);
+        let valid_config = account(DENALI, config_data);
+
+        let mut spl_mint_data = vec![0u8; 82];
+        spl_mint_data[45] = 1;
+        let spl_mint = account(abi::TOKEN, spl_mint_data);
+        let restart_ok = account(sysvar::ID, 499u64.to_le_bytes().to_vec());
+
+        let load = |market_data: &[u8],
+                    oracle_acc: Option<Account>,
+                    config_acc: Option<Account>,
+                    x_mint_acc: Option<Account>,
+                    restart_acc: Option<Account>| {
+            AccountLoader::with_accounts(
+                &rpc,
+                &[
+                    (market, Some(account(DENALI, market_data.to_vec()))),
+                    (oracle, oracle_acc),
+                    (config, config_acc),
+                    (x.mint, x_mint_acc),
+                    (sol.mint, Some(spl_mint.clone())),
+                    (LAST_RESTART_SLOT, restart_acc),
+                ],
+            )
+            .load_pool(market, x, sol, wallet)
+            .map(|block| block.venue())
+        };
+
+        assert_eq!(
+            load(
+                &data,
+                Some(valid_oracle.clone()),
+                Some(valid_config.clone()),
+                Some(spl_mint.clone()),
+                Some(restart_ok.clone()),
+            )
+            .unwrap(),
+            executor_v10_abi::Venue::Denali
+        );
+        // Missing LastRestartSlot sysvar still loads.
+        assert_eq!(
+            load(
+                &data,
+                Some(valid_oracle.clone()),
+                Some(valid_config.clone()),
+                Some(spl_mint.clone()),
+                None,
+            )
+            .unwrap(),
+            executor_v10_abi::Venue::Denali
+        );
+
+        let mut zero_cap = data.clone();
+        zero_cap[203..219].fill(0);
+        assert!(load(
+            &zero_cap,
+            Some(valid_oracle.clone()),
+            Some(valid_config.clone()),
+            Some(spl_mint.clone()),
+            Some(restart_ok.clone()),
+        )
+        .is_err());
+
+        let mut paused_market = data.clone();
+        paused_market[442] = 1;
+        assert!(load(
+            &paused_market,
+            Some(valid_oracle.clone()),
+            Some(valid_config.clone()),
+            Some(spl_mint.clone()),
+            Some(restart_ok.clone()),
+        )
+        .is_err());
+
+        // Pre-restart oracle (`oracle.slot <= last_restart_slot`) is rejected.
+        assert!(load(
+            &data,
+            Some(valid_oracle.clone()),
+            Some(valid_config.clone()),
+            Some(spl_mint.clone()),
+            Some(account(sysvar::ID, 500u64.to_le_bytes().to_vec())),
+        )
+        .is_err());
+
+        // Missing, wrong-owner, or zero-price oracle is rejected.
+        let mut zero_price_oracle = valid_oracle.clone();
+        zero_price_oracle.data[64..80].fill(0);
+        for bad_oracle in [
+            None,
+            Some(account(Pubkey::new_unique(), valid_oracle.data.clone())),
+            Some(zero_price_oracle),
+        ] {
+            assert!(load(
+                &data,
+                bad_oracle,
+                Some(valid_config.clone()),
+                Some(spl_mint.clone()),
+                Some(restart_ok.clone()),
+            )
+            .is_err());
+        }
+
+        // Missing or paused global config is rejected.
+        let mut paused_config = valid_config.clone();
+        paused_config.data[136] = 1;
+        for bad_config in [None, Some(paused_config)] {
+            assert!(load(
+                &data,
+                Some(valid_oracle.clone()),
+                bad_config,
+                Some(spl_mint.clone()),
+                Some(restart_ok.clone()),
+            )
+            .is_err());
+        }
+
+        // Token-2022 mint carrying TransferFeeConfig (tag 1) is rejected.
+        let mut t22_fee_mint = vec![0u8; 170 + 108];
+        t22_fee_mint[45] = 1;
+        t22_fee_mint[165] = 1;
+        t22_fee_mint[166..168].copy_from_slice(&1u16.to_le_bytes());
+        t22_fee_mint[168..170].copy_from_slice(&108u16.to_le_bytes());
+        assert!(load(
+            &data,
+            Some(valid_oracle),
+            Some(valid_config),
+            Some(account(abi::TOKEN_2022, t22_fee_mint)),
+            Some(restart_ok),
+        )
+        .is_err());
     }
 }
