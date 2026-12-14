@@ -372,6 +372,8 @@ fn each_crossing_venue_draws_its_walks_allowance() {
         order_book: 4,
         goonfi: 5,
         zerofi: 6,
+        denali: 7,
+        scorch: 8,
         extra_leg: 0,
     };
     let of = |venue, adaptive_orca| {

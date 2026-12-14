@@ -1,9 +1,11 @@
 //! V10 instruction builder for the on-chain arbitrage program.
 use crate::{
     archer::{self, ARCHER},
+    denali::{self, DENALI},
     dlmm_pro::{self, DLMM_PRO, DLMM_PRO_EVENT_AUTHORITY, DLMM_PRO_POOL_AUTHORITY},
     goonfi_v2::{self, GOONFI_V2},
     hylo::{HyloPool, HYLO_EXCHANGE, HYLO_STABILITY},
+    scorch::{self, SCORCH, SCORCH_CORE},
     stake_pool::{StakePool, SPL_STAKE_POOL},
     zerofi::{self, ZEROFI},
 };
@@ -54,8 +56,8 @@ pub const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPx
 pub const MEMO: Pubkey = pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 pub const ASSOCIATED: Pubkey = pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 pub const SYSTEM: Pubkey = pubkey!("11111111111111111111111111111111");
-/// The instructions sysvar, which GoonFi v2 and ZeroFi read to classify
-/// their caller.
+/// The instructions sysvar, which GoonFi v2, ZeroFi and Scorch read to
+/// classify their caller.
 const INSTRUCTIONS_SYSVAR: Pubkey = pubkey!("Sysvar1nstructions1111111111111111111111111");
 
 #[cfg(test)]
@@ -481,6 +483,14 @@ impl PoolPair {
                 ensure!(zerofi::is_market(data), "invalid ZeroFi mode-4 market");
                 zerofi::MARKET_PAIR
             }
+            DENALI => {
+                ensure!(denali::is_market(data), "invalid Denali market");
+                denali::MARKET_PAIR
+            }
+            SCORCH_CORE => {
+                ensure!(scorch::is_pair(data), "invalid Scorch pair config");
+                scorch::PAIR_LAYOUT
+            }
             FUTARCHY => {
                 // A live proposal splits the Dao's liquidity into spot, pass
                 // and fail pools, which the executor does not trade.
@@ -576,6 +586,13 @@ pub enum PoolKeys<'a> {
         vault_states: [Pubkey; 2],
         authority: Pubkey,
     },
+    Denali,
+    Scorch {
+        orderbook: Pubkey,
+        /// Asset config accounts in X/base order.
+        asset_configs: [Pubkey; 2],
+        pool_authority: Pubkey,
+    },
 }
 impl PoolKeys<'_> {
     fn program(self) -> Pubkey {
@@ -592,6 +609,8 @@ impl PoolKeys<'_> {
             Self::Archer { .. } => ARCHER,
             Self::GoonFi { .. } => GOONFI_V2,
             Self::ZeroFi { .. } => ZEROFI,
+            Self::Denali => DENALI,
+            Self::Scorch { .. } => SCORCH,
         }
     }
 
@@ -613,6 +632,8 @@ impl PoolKeys<'_> {
             Self::Archer { .. } => Venue::Archer,
             Self::GoonFi { .. } => Venue::GoonFi,
             Self::ZeroFi { .. } => Venue::ZeroFi,
+            Self::Denali => Venue::Denali,
+            Self::Scorch { .. } => Venue::Scorch,
         }
     }
 }
@@ -687,6 +708,8 @@ pub struct PoolAccounts {
     /// A Whirlpool's `PoolKeys::Whirlpool::adaptive_fee`; `None` for every
     /// other venue.
     whirlpool_adaptive_fee: Option<bool>,
+    /// Whether a Scorch swap may emit a `PermanentDelegate` Memo CPI.
+    scorch_memo: bool,
 }
 impl PoolAccounts {
     pub fn from_pump_keys(
@@ -788,6 +811,7 @@ impl PoolAccounts {
             accounts,
             pump_quote_is_base: Some(quote.mint == base.mint),
             whirlpool_adaptive_fee: None,
+            scorch_memo: false,
         })
     }
 
@@ -875,6 +899,7 @@ impl PoolAccounts {
             accounts,
             pump_quote_is_base: None,
             whirlpool_adaptive_fee: None,
+            scorch_memo: false,
         })
     }
 
@@ -890,6 +915,36 @@ impl PoolAccounts {
         archer::check_market(&pool, data)?;
         let vaults = PoolPair::read(ARCHER, data)?.vaults_for(x.mint, base.mint)?;
         Self::from_keys(pool, x, base, vaults, PoolKeys::Archer { books })
+    }
+
+    /// A Scorch pair's 12-account V10 block from its pair config, shared
+    /// orderbook, canonical `(asset0, asset1)` asset configs, and pool
+    /// authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_scorch_state(
+        pool: Pubkey,
+        data: &[u8],
+        orderbook: Pubkey,
+        asset_a_config: Pubkey,
+        asset_b_config: Pubkey,
+        pool_authority: Pubkey,
+        x: MintAccounts,
+        base: MintAccounts,
+    ) -> Result<Self> {
+        let pair = PoolPair::read(SCORCH_CORE, data)?;
+        let [x_vault, base_vault] = pair.vaults_for(x.mint, base.mint)?;
+        let asset_configs = pair.orient([asset_a_config, asset_b_config], x.mint, base.mint)?;
+        Self::from_keys(
+            pool,
+            x,
+            base,
+            [x_vault, base_vault],
+            PoolKeys::Scorch {
+                orderbook,
+                asset_configs,
+                pool_authority,
+            },
+        )
     }
 
     /// The conversions of an issuer, Hylo or a stake pool, at `pool`, which
@@ -922,6 +977,7 @@ impl PoolAccounts {
             accounts,
             pump_quote_is_base: None,
             whirlpool_adaptive_fee: None,
+            scorch_memo: false,
         })
     }
 
@@ -961,6 +1017,13 @@ impl PoolAccounts {
     }
     pub fn whirlpool_adaptive_fee(&self) -> Option<bool> {
         self.whirlpool_adaptive_fee
+    }
+    pub fn scorch_memo(&self) -> bool {
+        self.scorch_memo
+    }
+    pub fn with_scorch_memo(mut self, has_memo: bool) -> Self {
+        self.scorch_memo = has_memo;
+        self
     }
     pub fn pool(&self) -> Pubkey {
         self.pool
@@ -1003,6 +1066,10 @@ impl PoolAccounts {
         ensure!(
             owner != ARCHER,
             "Archer requires from_archer_state with its maker books"
+        );
+        ensure!(
+            owner != SCORCH_CORE && owner != SCORCH,
+            "Scorch requires from_scorch_state with its orderbook and asset configs"
         );
         if !uses_arrays(owner) {
             ensure!(
@@ -1082,6 +1149,7 @@ impl PoolAccounts {
                     authority,
                 }
             }
+            DENALI => PoolKeys::Denali,
             _ => bail!("unsupported V10 pool program"),
         };
         Self::from_keys(pool, x, base, [x_vault, base_vault], keys)
@@ -1185,6 +1253,34 @@ impl PoolAccounts {
                     AccountMeta::new(x_vault_state, false),
                     AccountMeta::new(base_vault_state, false),
                     AccountMeta::new_readonly(authority, false),
+                    AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                ]);
+            }
+            PoolKeys::Denali => {
+                accounts.extend([
+                    AccountMeta::new(pool, false),
+                    AccountMeta::new(x_vault, false),
+                    AccountMeta::new(base_vault, false),
+                    AccountMeta::new_readonly(denali::oracle(&pool), false),
+                    AccountMeta::new_readonly(denali::DENALI_CONFIG, false),
+                    AccountMeta::new_readonly(denali::DENALI_EVENT_AUTHORITY, false),
+                ]);
+            }
+            PoolKeys::Scorch {
+                orderbook,
+                asset_configs: [asset_x_config, asset_base_config],
+                pool_authority,
+            } => {
+                accounts.extend([
+                    AccountMeta::new(pool, false),
+                    AccountMeta::new(x_vault, false),
+                    AccountMeta::new(base_vault, false),
+                    AccountMeta::new_readonly(pool_authority, false),
+                    AccountMeta::new_readonly(SCORCH_CORE, false),
+                    AccountMeta::new_readonly(orderbook, false),
+                    AccountMeta::new(asset_x_config, false),
+                    AccountMeta::new(asset_base_config, false),
+                    AccountMeta::new_readonly(MEMO, false),
                     AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
                 ]);
             }
@@ -1318,6 +1414,7 @@ impl PoolAccounts {
                 PoolKeys::Whirlpool { adaptive_fee, .. } => adaptive_fee,
                 _ => None,
             },
+            scorch_memo: owner == SCORCH && uses_token_2022(x, base),
         })
     }
 }

@@ -1,7 +1,9 @@
 //! Batched, memoized account reads for building each mint's pools.
 use crate::archer::{self, ARCHER};
+use crate::denali::{self, DENALI};
 use crate::dlmm_pro::{self, DLMM_PRO};
 use crate::pump_fees::FeeRecipients;
+use crate::scorch::{self, SCORCH_CORE, SCORCH_ORDERBOOK, SCORCH_POOL_AUTHORITY};
 use crate::v10::{self as abi, MintAccounts, PoolAccounts};
 use crate::zerofi::{self, ZEROFI};
 use crate::{arrays, clmm};
@@ -25,6 +27,8 @@ pub struct AccountLoader<'a> {
     accounts: HashMap<Pubkey, Option<Account>>,
     /// Each scanned Archer market's maker books.
     archer_books: HashMap<Pubkey, Vec<(Pubkey, Account)>>,
+    /// Scanned Scorch asset config accounts.
+    scorch_assets: Option<Vec<(Pubkey, Account)>>,
 }
 
 impl<'a> AccountLoader<'a> {
@@ -33,6 +37,7 @@ impl<'a> AccountLoader<'a> {
             rpc,
             accounts: HashMap::new(),
             archer_books: HashMap::new(),
+            scorch_assets: None,
         }
     }
 
@@ -264,6 +269,50 @@ impl<'a> AccountLoader<'a> {
                 zerofi::check_market(&pool, &state.data, |key| self.fetched(key))?;
                 PoolAccounts::from_state(pool, ZEROFI, &state.data, x, base, &[], None)
             }
+            DENALI => {
+                let last_restart = self
+                    .fetched(&LAST_RESTART_SLOT)?
+                    .map(last_restart_slot)
+                    .transpose()?;
+                denali::check_market(&pool, &state.data, last_restart, |key| self.fetched(key))?;
+                PoolAccounts::from_state(pool, DENALI, &state.data, x, base, &[], None)
+            }
+            SCORCH_CORE => {
+                ensure!(
+                    scorch::is_active_pair(&state.data),
+                    "Scorch pair {pool}: inactive or invalid pair config"
+                );
+                let [idx_a, idx_b] = scorch::pair_asset_indices(&state.data)?;
+                let pair = abi::PoolPair::read(SCORCH_CORE, &state.data)?;
+                let orderbook = self.fetched(&SCORCH_ORDERBOOK)?.with_context(|| {
+                    format!("Scorch pair {pool}: orderbook {SCORCH_ORDERBOOK} not found")
+                })?;
+                ensure!(
+                    scorch::is_active_orderbook(orderbook.owner, &orderbook.data),
+                    "Scorch pair {pool}: inactive or invalid orderbook"
+                );
+                let vaults = pair.vaults();
+                let asset_a = self.find_scorch_asset(idx_a, pair.mints[0], vaults[0])?;
+                let asset_b = self.find_scorch_asset(idx_b, pair.mints[1], vaults[1])?;
+                let mut has_memo = false;
+                for mint_key in pair.mints {
+                    let mint = self.fetched(&mint_key)?.with_context(|| {
+                        format!("Scorch pair {pool}: mint {mint_key} not found")
+                    })?;
+                    has_memo |= scorch::has_permanent_delegate(mint.owner, &mint.data);
+                }
+                Ok(PoolAccounts::from_scorch_state(
+                    pool,
+                    &state.data,
+                    SCORCH_ORDERBOOK,
+                    asset_a,
+                    asset_b,
+                    SCORCH_POOL_AUTHORITY,
+                    x,
+                    base,
+                )?
+                .with_scorch_memo(has_memo))
+            }
             abi::CLMM | abi::PANCAKESWAP | abi::BYREAL => {
                 let clmm = clmm::Pool::decode(pool, &state.data)?;
                 let now = clock_unix_timestamp(&self.get(clock::ID)?)?;
@@ -379,6 +428,52 @@ impl<'a> AccountLoader<'a> {
         Ok(&self.archer_books[&market])
     }
 
+    fn scan_scorch_assets(&mut self) -> Result<&[(Pubkey, Account)]> {
+        if self.scorch_assets.is_none() {
+            let config = RpcProgramAccountsConfig {
+                filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
+                    0,
+                    vec![scorch::ASSET_TAG],
+                ))]),
+                account_config: RpcAccountInfoConfig {
+                    encoding: Some(UiAccountEncoding::Base64),
+                    ..RpcAccountInfoConfig::default()
+                },
+                ..RpcProgramAccountsConfig::default()
+            };
+            let mut assets = Vec::new();
+            for (key, account) in self
+                .rpc
+                .get_program_ui_accounts_with_config(&SCORCH_CORE, config)
+                .context("scan Scorch asset configs")?
+            {
+                let account = account
+                    .to_account()
+                    .with_context(|| format!("undecodable Scorch asset {key}"))?;
+                assets.push((key, account));
+            }
+            self.scorch_assets = Some(assets);
+        }
+        Ok(self.scorch_assets.as_deref().unwrap_or_default())
+    }
+
+    fn find_scorch_asset(&mut self, index: u16, mint: Pubkey, vault: Pubkey) -> Result<Pubkey> {
+        let mut matches = self
+            .scan_scorch_assets()?
+            .iter()
+            .filter(|(_, acc)| scorch::is_active_asset(acc.owner, &acc.data, index, mint, vault));
+        let (key, _) = matches.next().with_context(|| {
+            format!(
+                "no active Scorch asset config matching index {index}, mint {mint}, vault {vault}"
+            )
+        })?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous active Scorch asset config for index {index}"
+        );
+        Ok(*key)
+    }
+
     /// A concentrated pool listing its bitmap extension and each direction's
     /// walk up to its first array that does not exist.
     fn load_concentrated_pool(
@@ -442,6 +537,20 @@ fn pool_reads(pool: Pubkey, state: &Account) -> Result<Vec<Pubkey>> {
             let ([base_state, quote_state], authority) = zerofi::market_keys(&state.data)?;
             vec![base_state, quote_state, authority]
         }
+        DENALI => {
+            let pair = abi::PoolPair::read(state.owner, &state.data)?;
+            vec![
+                denali::oracle(&pool),
+                denali::DENALI_CONFIG,
+                pair.mints[0],
+                pair.mints[1],
+                LAST_RESTART_SLOT,
+            ]
+        }
+        SCORCH_CORE => {
+            let pair = abi::PoolPair::read(state.owner, &state.data)?;
+            vec![SCORCH_ORDERBOOK, pair.mints[0], pair.mints[1]]
+        }
         _ => vec![],
     })
 }
@@ -458,7 +567,7 @@ fn clock_unix_timestamp(account: &Account) -> Result<i64> {
     Ok(i64::from_le_bytes(abi::read(clock, 32)?))
 }
 
-/// The Archer aggregator skips books updated at or before this slot.
+/// The cluster's last restart slot, checked by Archer and Denali.
 fn last_restart_slot(account: &Account) -> Result<u64> {
     let slot = sysvar_data(account, "LastRestartSlot", 8)?;
     Ok(u64::from_le_bytes(abi::read(slot, 0)?))
