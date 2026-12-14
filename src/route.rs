@@ -5,10 +5,10 @@ use crate::loader::AccountLoader;
 use crate::v10::{
     self as abi, ConversionAccounts, DirectGroup, MarketGroup, MintAccounts, PoolAccounts,
 };
-use crate::{archer, goonfi_v2};
+use crate::{archer, denali, goonfi_v2, scorch};
 use anyhow::{bail, ensure, Context, Result};
 use executor_v10_abi::cost::{
-    each_route_pools, transaction_cu, BasketGroup, BasketPool, DEFAULT_CONVERTER,
+    each_route_pools, transaction_cu, BasketGroup, BasketPool, DEFAULT_CONVERTER, SCORCH_MEMO_CU,
 };
 use executor_v10_abi::{Venue, MAX_COMPUTE_UNIT_LIMIT, MAX_GROUPS};
 use solana_sdk::{instruction::Instruction, pubkey, pubkey::Pubkey};
@@ -503,10 +503,18 @@ impl Basket {
             .map_or(DEFAULT_CONVERTER, |c| c.pool.venue());
         // The limit is a fixed-width field, so its value leaves the
         // instruction's length unchanged.
-        let goonfi_listing = goonfi_v2::listing_cu(&self.instruction(MAX_COMPUTE_UNIT_LIMIT)?);
+        let ix = self.instruction(MAX_COMPUTE_UNIT_LIMIT)?;
+        let goonfi_listing = goonfi_v2::listing_cu(&ix);
+        let scorch_listing = scorch::listing_cu(&ix);
         Ok(
             transaction_cu(&groups, converter, self.header.use_flashloan)
-                + swap_extra_cu(&shapes, &groups, goonfi_listing),
+                + swap_extra_cu(
+                    &shapes,
+                    &groups,
+                    self.conversion.as_ref().map(|c| &c.pool),
+                    goonfi_listing,
+                    scorch_listing,
+                ),
         )
     }
 
@@ -553,29 +561,42 @@ impl Basket {
     }
 }
 
-/// The swap work `transaction_cu` leaves to its caller: admitting the Archer
-/// books of every pool the transaction lists, then the costliest route's
-/// Archer book fills and GoonFi sysvar listings, `goonfi_listing` each, since
-/// a transaction executes one route. `groups` are the `shapes`' costs, in the
-/// same order.
-fn swap_extra_cu(shapes: &[Shape<'_>], groups: &[BasketGroup<'_>], goonfi_listing: u32) -> u32 {
-    let parse_cu = archer::parse_cu(
+/// The swap work `transaction_cu` leaves to its caller: admitting Archer
+/// books and deriving Denali oracle PDAs for every pool the transaction lists,
+/// then the costliest route's Archer book fills, GoonFi/Scorch sysvar listings,
+/// and Scorch Memo CPIs, since a transaction executes one route.
+fn swap_extra_cu(
+    shapes: &[Shape<'_>],
+    groups: &[BasketGroup<'_>],
+    conversion: Option<&PoolAccounts>,
+    goonfi_listing: u32,
+    scorch_listing: u32,
+) -> u32 {
+    let blocks = || {
         shapes
             .iter()
             .flat_map(|shape| shape.pools.iter().copied())
-            .map(PoolAccounts::accounts),
-    );
+            .chain(conversion)
+            .map(PoolAccounts::accounts)
+    };
+    let parse_cu = archer::parse_cu(blocks()) + denali::parse_cu(blocks());
     let swap_cu = |pool: &PoolAccounts| match pool.venue() {
         Venue::Archer => archer::swap_cu(pool.accounts()),
         Venue::GoonFi => goonfi_listing,
+        Venue::Scorch => scorch_listing + u32::from(pool.scorch_memo()) * SCORCH_MEMO_CU,
         _ => 0,
     };
     let mut most = 0;
-    each_route_pools(groups, |group, pools, _| {
+    each_route_pools(groups, |group, pools, converts| {
         let route = pools
             .iter()
             .map(|&pool| swap_cu(shapes[group].pools[pool]))
-            .sum::<u32>();
+            .sum::<u32>()
+            + if converts {
+                conversion.map_or(0, swap_cu)
+            } else {
+                0
+            };
         most = most.max(route);
     });
     parse_cu + most

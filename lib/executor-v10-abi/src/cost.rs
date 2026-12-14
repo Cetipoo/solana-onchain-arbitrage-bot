@@ -68,6 +68,10 @@ pub enum Venue {
     /// A ZeroFi mode-4 market: an oracle-priced tiered curve the executor
     /// quotes at lane 24, the lane an unclassified CPI caller gets.
     ZeroFi,
+    /// A Denali market: an oracle-priced piecewise-linear bucket curve.
+    Denali,
+    /// A Scorch pair: single-pass pair ladder or two-pass asset ladders.
+    Scorch,
 }
 
 /// One venue's work. `select` parses, validates and quotes a pool before the
@@ -358,6 +362,22 @@ impl Venue {
                 token_2022: 6_000,
                 ..MANIFEST_COST
             },
+            Self::Denali => VenueCost {
+                select: 10_000,
+                interval: 2_500,
+                swap: 95_000,
+                crossing: 11_000,
+                token_2022: 16_000,
+                ..MANIFEST_COST
+            },
+            Self::Scorch => VenueCost {
+                select: 18_000,
+                interval: 2_500,
+                swap: 99_000,
+                crossing: 600,
+                token_2022: 10_000,
+                ..MANIFEST_COST
+            },
         }
     }
 
@@ -376,8 +396,8 @@ impl Venue {
 }
 
 /// Manifest's costs, which a market listing globals shares apart from its
-/// swap and crossing. Archer shares its search charges; GoonFi v2 and ZeroFi
-/// its preparation, loading, crossing search and bound.
+/// swap and crossing. Archer shares its search charges; GoonFi v2, ZeroFi,
+/// Denali and Scorch its preparation, loading, crossing search and bound.
 const MANIFEST_COST: VenueCost = VenueCost {
     select: 2_500,
     prepare: 800,
@@ -526,9 +546,16 @@ pub const ARCHER_BOOK_CU: u32 = 2_000;
 /// Archer pool a transaction carries, including a deferred bid-reserve
 /// projection over all its levels.
 pub const ARCHER_BOOK_PARSE_CU: u32 = 6_000;
+/// Each rejected bump during Denali's canonical oracle PDA derivation.
+pub const DENALI_ORACLE_PDA_REJECT_CU: u32 = 1_500;
 /// A GoonFi v2 swap's work per byte of the instructions sysvar, whose every
 /// instruction and account it reads to classify its caller.
 const GOONFI_LISTING_BYTE_CU: u32 = 8;
+/// A Scorch swap's work per byte of the instructions sysvar.
+const SCORCH_LISTING_BYTE_CU: u32 = 2;
+/// Extra Scorch work when a mint carries a non-zero `PermanentDelegate`
+/// extension and triggers a Memo CPI.
+pub const SCORCH_MEMO_CU: u32 = 2_000;
 /// A swap paying our wallet makes one more token transfer: a DLMM host
 /// share of the protocol fee, or a DAMM v2 referral.
 pub const PAYOUT_CLAIM_CU: u32 = 3_500;
@@ -547,6 +574,12 @@ const HEADROOM_FEE_LEGS: u32 = 3;
 /// instructions sysvar holds `sysvar_len` bytes.
 pub const fn goonfi_listing_cu(sysvar_len: usize) -> u32 {
     (sysvar_len as u32).saturating_mul(GOONFI_LISTING_BYTE_CU)
+}
+
+/// A Scorch swap's work, beyond its venue's, in a transaction whose
+/// instructions sysvar holds `sysvar_len` bytes.
+pub const fn scorch_listing_cu(sysvar_len: usize) -> u32 {
+    (sysvar_len as u32).saturating_mul(SCORCH_LISTING_BYTE_CU)
 }
 
 impl VenueCost {
@@ -638,6 +671,10 @@ struct Allowance {
     goonfi: u32,
     /// A ZeroFi mode-4 market's tiered curve walk.
     zerofi: u32,
+    /// A Denali market's piecewise-linear bucket walk.
+    denali: u32,
+    /// A Scorch pair's piecewise-linear ladder walk.
+    scorch: u32,
     /// An adaptive-fee Whirlpool, whose walk also traverses fee groups.
     adaptive_orca: u32,
     /// Manifest, with or without globals, and Archer.
@@ -652,6 +689,8 @@ const SHORT_ALLOWANCE: Allowance = Allowance {
     concentrated: 40_000,
     goonfi: 82_000,
     zerofi: 75_000,
+    denali: 160_000,
+    scorch: 75_000,
     adaptive_orca: 40_000,
     order_book: 60_000,
     extra_leg: 20_000,
@@ -664,6 +703,8 @@ const LONG_ALLOWANCE: Allowance = Allowance {
     concentrated: 32_000,
     goonfi: 57_000,
     zerofi: 66_000,
+    denali: 170_000,
+    scorch: 90_000,
     // The least swept value at which replayed three-leg routes through an
     // adaptive Whirlpool kept their unconstrained profit.
     adaptive_orca: 83_000,
@@ -683,6 +724,8 @@ impl Allowance {
             | Venue::DlmmPro => Some(self.concentrated),
             Venue::GoonFi => Some(self.goonfi),
             Venue::ZeroFi => Some(self.zerofi),
+            Venue::Denali => Some(self.denali),
+            Venue::Scorch => Some(self.scorch),
             Venue::Manifest | Venue::ManifestGlobal | Venue::Archer => Some(self.order_book),
             _ => None,
         }
